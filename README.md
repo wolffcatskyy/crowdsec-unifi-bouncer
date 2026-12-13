@@ -11,6 +11,9 @@
 
 Drop-in install of the official [CrowdSec firewall bouncer](https://github.com/crowdsecurity/cs-firewall-bouncer) on UniFi OS devices — with persistence through reboots and controller reprovisioning, and automatic recovery after firmware updates (via on-boot-script-2.x, which the installer sets up if it's missing). Includes an intelligent sidecar proxy that scores and prioritizes threats when you have more decisions than your device can hold.
 
+> [!NOTE]
+> **Next-generation design in progress.** The current release line stays supported and maintained. In parallel, a clean-architecture design is being developed and reviewed in the open: self-healing, predictable, lightweight, effortless. One authoritative decision set, deterministic selection, verification of actual firewall state against desired state, and measurement gates that decide rewrite versus targeted cleanup. This is a living design and will change as review and measurements land. See the [strategy document](https://github.com/wolffcatskyy/crowdsec-unifi-bouncer/blob/next-gen-design/NEXT-GEN-STRATEGY.md) and share feedback in issues.
+
 > [!TIP]
 > **v2.5.4 Released** — the bouncer now comes back on its own after a UniFi OS firmware update (beta: not yet verified on real hardware, [reports welcome](https://github.com/wolffcatskyy/crowdsec-unifi-bouncer/discussions/46)). Updates reset `/etc` and root's crontab, which used to leave the bouncer silently stopped; the installer now enables the service and, with [on-boot-script-2.x](https://github.com/unifi-utilities/unifi-common), hooks `boot-restore.sh` to put everything back on every boot. Thanks @RichBrew ([#46](https://github.com/wolffcatskyy/crowdsec-unifi-bouncer/discussions/46)). v2.5.3 fixed the capacity monitor reading 0% on ipset 7.x (thanks @ahmaddxb, #63). [Release notes](https://github.com/wolffcatskyy/crowdsec-unifi-bouncer/releases/tag/v2.5.4)
 
