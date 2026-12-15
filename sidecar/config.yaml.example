@@ -50,6 +50,14 @@ eviction_mode: "cap"
 # bouncer is cleanly restarted and sends its startup full sync. No timed resync.
 cap_scope: "incremental"
 
+# Daemon ipset read-back: verifies desired transitions against actual
+# firewall membership. Set interval: 0s to disable (remote sidecar with
+# no ipset access); verified state then stays unknown, never assumed.
+read_back:
+  interval: 60s
+  ipset_v4: "crowdsec-blacklists"
+  ipset_v6: "crowdsec6-blacklists"
+
 # How long to cache LAPI responses
 # Reduces load on LAPI while ensuring bouncer gets fresh-enough data
 cache_ttl: 60s

@@ -140,7 +140,12 @@ so status always reports `hidden_claims_possible: true` and never claims a
 value has no local ban.
 
 Desired transitions stay pending, with age, until ipset read-back verifies
-them. Delivery alone is not verification.
+them. Delivery alone is not verification. The daemon reads the managed
+ipsets itself on the `read_back.interval` (default 60s; `0s` disables it
+for a remote sidecar with no ipset access, leaving verified state
+unknown). An unreachable ipset degrades to unknown and never stalls
+enforcement. Filtered `/v1/decisions` queries are diagnostic only: they
+never replace tracker state, gate counts, or the unfiltered cache.
 
 A reconcile gate holds suspicious full-sync snapshots: empty after nonempty,
 or a raw count below half the last accepted count for a family, returns 503

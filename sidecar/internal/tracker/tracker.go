@@ -127,14 +127,14 @@ type Entry struct {
 }
 
 type entry struct {
-	value           string `json:"value"`
+	value           string
 	claims          map[string]*Claim
-	pendingSince    time.Time `json:"pending_since"`
-	deliveredAt     time.Time `json:"delivered_at"`
-	verifiedAt      time.Time `json:"verified_at"`
+	pendingSince    time.Time
+	deliveredAt     time.Time
+	verifiedAt      time.Time
 	verifiedPresent *bool
-	firstSeen       time.Time `json:"first_seen"`
-	lastChange      time.Time `json:"last_change"`
+	firstSeen       time.Time
+	lastChange      time.Time
 }
 
 func (e *entry) desired() bool {
@@ -215,13 +215,13 @@ type Tombstone struct {
 }
 
 type tombstone struct {
-	value           string `json:"value"`
+	value           string
 	releasedClaims  map[string]struct{}
-	pendingSince    time.Time `json:"pending_since"`
-	deliveredAt     time.Time `json:"delivered_at"`
-	verifiedAt      time.Time `json:"verified_at"`
+	pendingSince    time.Time
+	deliveredAt     time.Time
+	verifiedAt      time.Time
 	verifiedPresent *bool
-	deletedAt       time.Time `json:"deleted_at"`
+	deletedAt       time.Time
 }
 
 func (tb *tombstone) snapshot(now time.Time) Tombstone {
@@ -260,7 +260,7 @@ type Snapshot struct {
 // StreamTracker owns the authoritative claim set for one address family.
 type StreamTracker struct {
 	mu           sync.Mutex
-	maxDecisions int `json:"max_decisions"`
+	maxDecisions int
 	totalCap     bool
 	mode         EvictionMode
 	logger       *slog.Logger
@@ -566,15 +566,13 @@ func (t *StreamTracker) releaseClaim(d lapi.Decision, now time.Time) (sendDeleti
 	if !ok {
 		// Known value, unknown claim. The deduplicated stream can hide
 		// claims, so this deletion may belong to a claim we never saw.
-		// If any selected claim remains, suppress: sending a value
-		// deletion could lift enforcement another claim owns. If nothing
-		// selected remains, pass it through.
-		if e.desired() {
-			t.logger.Debug("stream: suppressing deletion for unknown claim while selected claims remain",
-				"value", d.Value, "claim", key)
-			return false, nil
-		}
-		return true, nil
+		// Hold it exactly like an unknown value, whether or not a
+		// selected claim remains: sending a value deletion for a claim
+		// this sidecar never observed could remove a hidden local or
+		// foreign entry, including when every visible claim is dropped.
+		t.logger.Debug("stream: holding deletion for unknown claim on known value",
+			"value", d.Value, "claim", key, "desired", e.desired())
+		return false, nil
 	}
 	wasSelected := c.Selected
 	delete(e.claims, key)

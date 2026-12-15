@@ -16,6 +16,7 @@ import (
 
 	"github.com/wolffcatskyy/crowdsec-unifi-bouncer/sidecar/internal/abuseipdb"
 	"github.com/wolffcatskyy/crowdsec-unifi-bouncer/sidecar/internal/config"
+	"github.com/wolffcatskyy/crowdsec-unifi-bouncer/sidecar/internal/ipset"
 	"github.com/wolffcatskyy/crowdsec-unifi-bouncer/sidecar/internal/lapi"
 	"github.com/wolffcatskyy/crowdsec-unifi-bouncer/sidecar/internal/scorer"
 	"github.com/wolffcatskyy/crowdsec-unifi-bouncer/sidecar/internal/tracker"
@@ -84,6 +85,23 @@ type Handler struct {
 	// Background checks
 	bgCancel context.CancelFunc
 	bgWg     sync.WaitGroup
+
+	// ipset read-back: injectable for tests. Unavailable reads degrade
+	// verified state to unknown; they never verify or stall enforcement.
+	readIPSet  func(ctx context.Context, name string) ipset.Set
+	readBackMu sync.RWMutex
+	readBackV4 readBackStatus
+	readBackV6 readBackStatus
+}
+
+type readBackStatus struct {
+	Set          string    `json:"set"`
+	Available    bool      `json:"available"`
+	CheckedAt    time.Time `json:"checked_at,omitempty"`
+	Entries      int       `json:"entries"`
+	MissingCount int       `json:"missing_count"`
+	ForeignCount int       `json:"foreign_count"`
+	Error        string    `json:"error,omitempty"`
 }
 
 // New creates a new Handler.
@@ -123,6 +141,7 @@ func New(cfg *config.Config, logger *slog.Logger) *Handler {
 		streamTracker:   tracker.NewWithScope(cfg.MaxDecisions, tracker.EvictionMode(cfg.EvictionMode), cfg.CapScope == "total", logger),
 		streamTrackerV6: tracker.NewWithScope(cfg.EffectiveMaxDecisionsV6(), tracker.EvictionMode(cfg.EvictionMode), cfg.CapScope == "total", logger),
 		abuseReporter:   abuseipdb.New(cfg.AbuseIPDB, logger),
+		readIPSet:       ipset.Read,
 	}
 }
 
@@ -168,11 +187,20 @@ func (h *Handler) handleDecisions(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 
-	// Check cache
-	decisions, stats, fromCache := h.getCachedDecisions()
+	// Only an unfiltered query is an authoritative full snapshot. A
+	// filtered or diagnostic query must never replace tracker state,
+	// poison reconcile-gate counts, or populate the cache served to
+	// unfiltered callers, so it bypasses cache read and write entirely.
+	authoritative := len(r.URL.Query()) == 0
+	var decisions []lapi.Decision
+	var stats scorer.Stats
+	fromCache := false
+	if authoritative {
+		decisions, stats, fromCache = h.getCachedDecisions()
+	}
 	if !fromCache {
 		var err error
-		decisions, stats, err = h.fetchAndScoreDecisions(ctx, r.URL.Query())
+		decisions, stats, err = h.fetchAndScoreDecisions(ctx, r.URL.Query(), authoritative)
 		if errors.Is(err, errGateHeld) {
 			w.Header().Set("Retry-After", "60")
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
@@ -187,7 +215,9 @@ func (h *Handler) handleDecisions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		h.setCachedDecisions(decisions, stats)
+		if authoritative {
+			h.setCachedDecisions(decisions, stats)
+		}
 
 		h.logger.Info("fetched decisions from upstream",
 			"total", stats.TotalDecisions,
@@ -726,23 +756,87 @@ func (h *Handler) writeTopNLabeledMetric(w http.ResponseWriter, name, help, metr
 	}
 }
 
-// StartBackgroundChecks starts the false-negative checker goroutine.
+// StartBackgroundChecks starts the false-negative checker and the ipset
+// read-back loop, each independently gated by its own config.
 func (h *Handler) StartBackgroundChecks(ctx context.Context) {
-	if !h.cfg.Effectiveness.FalseNegativeCheck.Enabled {
-		h.logger.Info("false-negative checker disabled")
-		return
-	}
-
 	bgCtx, cancel := context.WithCancel(ctx)
 	h.bgCancel = cancel
 
-	h.bgWg.Add(1)
-	go h.falseNegativeChecker(bgCtx)
+	if h.cfg.Effectiveness.FalseNegativeCheck.Enabled {
+		h.bgWg.Add(1)
+		go h.falseNegativeChecker(bgCtx)
+		h.logger.Info("false-negative checker started",
+			"interval", h.cfg.Effectiveness.FalseNegativeCheck.Interval,
+			"lookback", h.cfg.Effectiveness.FalseNegativeCheck.Lookback,
+		)
+	} else {
+		h.logger.Info("false-negative checker disabled")
+	}
 
-	h.logger.Info("false-negative checker started",
-		"interval", h.cfg.Effectiveness.FalseNegativeCheck.Interval,
-		"lookback", h.cfg.Effectiveness.FalseNegativeCheck.Lookback,
-	)
+	if h.cfg.ReadBack.Interval > 0 {
+		h.bgWg.Add(1)
+		go h.readBackLoop(bgCtx)
+		h.logger.Info("ipset read-back loop started",
+			"interval", h.cfg.ReadBack.Interval,
+			"ipset_v4", h.cfg.ReadBack.IPSetV4,
+			"ipset_v6", h.cfg.ReadBack.IPSetV6,
+		)
+	} else {
+		h.logger.Info("ipset read-back loop disabled; verified state stays unknown")
+	}
+}
+
+// readBackLoop periodically reads the managed ipsets and applies the
+// result to the trackers, clearing pending transitions that actual
+// membership confirms. An unreachable ipset (remote sidecar, missing
+// binary or set) degrades to unknown: nothing is verified, enforcement
+// is untouched, and the loop keeps trying.
+func (h *Handler) readBackLoop(ctx context.Context) {
+	defer h.bgWg.Done()
+	h.runReadBackOnce(ctx)
+	ticker := time.NewTicker(h.cfg.ReadBack.Interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			h.logger.Info("ipset read-back loop stopped")
+			return
+		case <-ticker.C:
+			h.runReadBackOnce(ctx)
+		}
+	}
+}
+
+func (h *Handler) runReadBackOnce(ctx context.Context) {
+	h.applyReadBack(ctx, h.cfg.ReadBack.IPSetV4, h.streamTracker, &h.readBackV4)
+	h.applyReadBack(ctx, h.cfg.ReadBack.IPSetV6, h.streamTrackerV6, &h.readBackV6)
+}
+
+func (h *Handler) applyReadBack(ctx context.Context, name string, tr *tracker.StreamTracker, slot *readBackStatus) {
+	if name == "" {
+		return
+	}
+	readCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	set := h.readIPSet(readCtx, name)
+	status := readBackStatus{Set: name, Available: set.Available, CheckedAt: set.ReadAt, Entries: set.Entries, Error: set.Error}
+	if set.Available {
+		missing, foreign := tr.ApplyReadBack(set.Members)
+		status.MissingCount = len(missing)
+		status.ForeignCount = len(foreign)
+	} else {
+		h.logger.Debug("ipset read-back unavailable; verified state unknown",
+			"set", name, "error", set.Error)
+	}
+	h.readBackMu.Lock()
+	*slot = status
+	h.readBackMu.Unlock()
+}
+
+func (h *Handler) readBackStatuses() (v4, v6 readBackStatus) {
+	h.readBackMu.RLock()
+	defer h.readBackMu.RUnlock()
+	return h.readBackV4, h.readBackV6
 }
 
 // StopBackgroundChecks stops background goroutines and waits for them to finish.
@@ -925,7 +1019,7 @@ func (h *Handler) setCachedDecisions(decisions []lapi.Decision, stats scorer.Sta
 }
 
 // fetchAndScoreDecisions fetches from upstream, scores, and truncates.
-func (h *Handler) fetchAndScoreDecisions(ctx context.Context, query map[string][]string) ([]lapi.Decision, scorer.Stats, error) {
+func (h *Handler) fetchAndScoreDecisions(ctx context.Context, query map[string][]string, authoritative bool) ([]lapi.Decision, scorer.Stats, error) {
 	start := time.Now()
 	decisions, err := h.client.GetDecisions(ctx, query)
 	if err != nil {
@@ -937,13 +1031,18 @@ func (h *Handler) fetchAndScoreDecisions(ctx context.Context, query map[string][
 	h.lastUpstreamCall = time.Now()
 	h.metricsMu.Unlock()
 
+	result, dropped, stats := h.scoreAndCapPerFamily(decisions)
+	if !authoritative {
+		// Filtered/diagnostic response: score and cap for the caller,
+		// but touch no enforcement state, gate counts, or cache.
+		return result, stats, nil
+	}
 	rawV4, rawV6 := SplitByFamily(decisions)
 	h.streamMu.Lock()
 	defer h.streamMu.Unlock()
 	if !h.gateCheck(len(rawV4), len(rawV6)) {
 		return nil, scorer.Stats{}, errGateHeld
 	}
-	result, dropped, stats := h.scoreAndCapPerFamily(decisions)
 	syncV4, syncV6 := SplitByFamily(result)
 	dropV4, dropV6 := SplitByFamily(dropped)
 	h.streamTracker.ReplaceBaseline(syncV4, dropV4)

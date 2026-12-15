@@ -29,6 +29,7 @@ type familyStatus struct {
 	Entries       []tracker.Entry     `json:"entries"`
 	Tombstones    []tracker.Tombstone `json:"tombstones,omitempty"`
 	Metrics       tracker.Metrics     `json:"metrics"`
+	ReadBack      readBackStatus      `json:"read_back"`
 }
 
 type statusResponse struct {
@@ -64,13 +65,14 @@ func (h *Handler) authorizeStatus(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
-func familySnapshot(t *tracker.StreamTracker) familyStatus {
+func familySnapshot(t *tracker.StreamTracker, rb readBackStatus) familyStatus {
 	snap := t.Snapshot()
 	return familyStatus{
 		DesiredValues: t.DesiredValues(),
 		Entries:       snap.Entries,
 		Tombstones:    snap.Tombstones,
 		Metrics:       snap.Metrics,
+		ReadBack:      rb,
 	}
 }
 
@@ -97,13 +99,14 @@ func (h *Handler) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	h.streamMu.Unlock()
 
+	rbV4, rbV6 := h.readBackStatuses()
 	resp := statusResponse{
 		SchemaVersion:        StatusSchemaVersion,
 		GeneratedAt:          h.now(),
 		HiddenClaimsPossible: true,
 		Gate:                 gate,
-		IPv4:                 familySnapshot(h.streamTracker),
-		IPv6:                 familySnapshot(h.streamTrackerV6),
+		IPv4:                 familySnapshot(h.streamTracker, rbV4),
+		IPv6:                 familySnapshot(h.streamTrackerV6, rbV6),
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(resp)
@@ -111,8 +114,8 @@ func (h *Handler) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 // whyResponse separates the four layers an operator or agent must not
 // conflate: observed decision claims, desired selection, delivered state,
-// and verified firewall state (unknown from the daemon; the CLI merges
-// local ipset read-back).
+// and verified firewall state (daemon ipset read-back when available,
+// unknown otherwise; the CLI merges its own local read-back).
 type whyResponse struct {
 	SchemaVersion        int           `json:"schema_version"`
 	Value                string        `json:"value"`
@@ -142,7 +145,7 @@ type appliedLayer struct {
 }
 
 type verifiedLayer struct {
-	State     string    `json:"state"` // unknown from daemon; CLI read-back decides
+	State     string    `json:"state"` // read_back when verified, else unknown
 	Present   *bool     `json:"present,omitempty"`
 	CheckedAt time.Time `json:"checked_at,omitempty"`
 }

@@ -106,7 +106,7 @@ get_ipset_stats() {
     local maxelem=0
     local fill_ratio=0
 
-    if ipset list "$IPSET_NAME" -t 2>/dev/null | grep -q "^Name:"; then
+    if ipset list "$IPSET_NAME" -t 2>/dev/null | grep "^Name:" >/dev/null; then
         entries=$(ipset list "$IPSET_NAME" -t 2>/dev/null | awk '/^Number of entries:/{print $NF}')
         # ipset 7.x (UniFi OS) prints capacity inline in the Header line; older
         # ipset prints a standalone "Maxelem:" line. Try Header first, fall back.

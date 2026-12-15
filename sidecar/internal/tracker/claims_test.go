@@ -125,3 +125,29 @@ func TestCanonicalValue(t *testing.T) {
 		t.Fatalf("got %s", got)
 	}
 }
+
+func TestUnknownClaimOnUnselectedValueHeld(t *testing.T) {
+	tr := New(1, ModeCap, testLogger())
+	tr.FilterStream(&lapi.DecisionStream{New: []lapi.Decision{claimDecision(1, "192.0.2.1", "CAPI")}})
+	// 192.0.2.2 is known but capacity-dropped (unselected).
+	tr.FilterStream(&lapi.DecisionStream{New: []lapi.Decision{claimDecision(2, "192.0.2.2", "CAPI")}})
+	// A deletion for a claim never observed must be held, not sent
+	// downstream by value: it could remove a hidden local or foreign
+	// entry for that value.
+	_, deleted := tr.FilterStream(&lapi.DecisionStream{
+		Deleted: []lapi.Decision{claimDecision(99, "192.0.2.2", "crowdsec")},
+	})
+	if len(deleted) != 0 {
+		t.Fatalf("unknown-claim deletion on unselected value sent: %+v", deleted)
+	}
+	// Same while a selected claim remains on the value.
+	_, deleted = tr.FilterStream(&lapi.DecisionStream{
+		Deleted: []lapi.Decision{claimDecision(98, "192.0.2.1", "crowdsec")},
+	})
+	if len(deleted) != 0 {
+		t.Fatalf("unknown-claim deletion on selected value sent: %+v", deleted)
+	}
+	if entry, _, known := tr.Lookup("192.0.2.1"); !known || !entry.Desired {
+		t.Fatalf("selected entry disturbed: %+v known=%v", entry, known)
+	}
+}

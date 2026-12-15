@@ -31,7 +31,18 @@ type Config struct {
 	UpstreamTLS     UpstreamTLSConfig   `yaml:"upstream_tls"`
 	// StatusToken guards /sidecar/status*. Empty means loopback only.
 	// Prefer the SIDECAR_STATUS_TOKEN environment variable over the file.
-	StatusToken string `yaml:"status_token"`
+	StatusToken string         `yaml:"status_token"`
+	ReadBack    ReadBackConfig `yaml:"read_back"`
+}
+
+// ReadBackConfig controls the daemon ipset read-back loop that verifies
+// desired transitions against actual firewall membership. Interval 0
+// disables it (remote sidecar with no ipset access); verified state then
+// stays unknown, never assumed.
+type ReadBackConfig struct {
+	Interval time.Duration `yaml:"interval"`
+	IPSetV4  string        `yaml:"ipset_v4"`
+	IPSetV6  string        `yaml:"ipset_v6"`
 }
 
 // UpstreamTLSConfig configures TLS for outgoing calls to the upstream LAPI.
@@ -154,9 +165,14 @@ func Load(path string) (*Config, error) {
 
 	cfg := &Config{
 		// Defaults
-		ListenAddr:      "127.0.0.1:8081",
-		MaxDecisions:    15000,
-		CacheTTL:        60 * time.Second,
+		ListenAddr:   "127.0.0.1:8081",
+		MaxDecisions: 15000,
+		CacheTTL:     60 * time.Second,
+		ReadBack: ReadBackConfig{
+			Interval: 60 * time.Second,
+			IPSetV4:  "crowdsec-blacklists",
+			IPSetV6:  "crowdsec6-blacklists",
+		},
 		UpstreamTimeout: 120 * time.Second,
 		LogLevel:        "info",
 		Health: HealthConfig{
@@ -220,6 +236,12 @@ func Load(path string) (*Config, error) {
 
 	if cfg.CapScope == "" {
 		cfg.CapScope = "incremental"
+	}
+	if cfg.ReadBack.IPSetV4 == "" {
+		cfg.ReadBack.IPSetV4 = "crowdsec-blacklists"
+	}
+	if cfg.ReadBack.IPSetV6 == "" {
+		cfg.ReadBack.IPSetV6 = "crowdsec6-blacklists"
 	}
 
 	// Upstream LAPI TLS environment variable overrides
@@ -300,6 +322,9 @@ func (c *Config) Validate() error {
 	}
 	if c.CacheTTL < 0 {
 		return fmt.Errorf("cache_ttl cannot be negative")
+	}
+	if c.ReadBack.Interval < 0 {
+		return fmt.Errorf("read_back.interval cannot be negative")
 	}
 	if c.EvictionMode != "" && c.EvictionMode != "cap" && c.EvictionMode != "evict" {
 		return fmt.Errorf("eviction_mode must be 'cap' or 'evict', got %q", c.EvictionMode)
