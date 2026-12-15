@@ -1,23 +1,28 @@
-// Package tracker implements stream-aware decision capping.
+// Package tracker implements claims-based stream decision capping.
 //
 // The CrowdSec LAPI streaming endpoint (/v1/decisions/stream) operates in two modes:
 //   - startup=true: Full sync — returns all active decisions at once
 //   - startup=false: Incremental — returns only new/deleted decisions since last poll
 //
-// Without stream tracking, the sidecar correctly caps full sync responses to max_decisions,
-// but incremental updates bypass the cap because each small batch (often 1 decision) is
-// independently smaller than the limit. Between bouncer-startup full syncs, enough
-// incremental CAPI decisions accumulate to push the bouncer's ipset over its maxelem limit.
+// Every observed decision is a claim on a value. A value is desired while at
+// least one selected claim remains; deleting one decision releases only that
+// claim and must not lift enforcement owned by another claim. Capacity counts
+// are derived from the claim set, never maintained as a separate counter that
+// can drift from it.
 //
-// StreamTracker solves this by maintaining a cumulative count of CAPI decisions passed
-// to the bouncer between full syncs. LOCAL decisions (origin: crowdsec, cscli) are always
-// passed through regardless of count. Two eviction modes are supported:
-//   - "cap": Simply stop adding new CAPI decisions once at the limit
-//   - "evict": Replace the oldest tracked CAPI decisions with newer ones when at the limit
+// LOCAL decisions (origin: crowdsec, cscli) are always selected. Nonlocal
+// baseline decisions that survive full-sync scoring are selected. Incremental
+// nonlocal decisions are selected subject to the configured cap:
+//   - "cap": stop selecting new nonlocal values once at the limit
+//   - "evict": rotate the oldest selected incremental claim out of the
+//     selection (bookkeeping only; no deletion is synthesized downstream)
 package tracker
 
 import (
+	"fmt"
 	"log/slog"
+	"net"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,94 +30,273 @@ import (
 	"github.com/wolffcatskyy/crowdsec-unifi-bouncer/sidecar/internal/lapi"
 )
 
-// EvictionMode controls what happens when CAPI decisions exceed the cap.
+// EvictionMode controls what happens when nonlocal decisions exceed the cap.
 type EvictionMode string
 
 const (
-	// ModeCap stops adding new CAPI decisions once the limit is reached.
+	// ModeCap stops selecting new nonlocal decisions once the limit is reached.
 	ModeCap EvictionMode = "cap"
-	// ModeEvict replaces the oldest CAPI decisions with newer ones when at the limit.
+	// ModeEvict rotates the oldest selected incremental claim out of selection.
 	ModeEvict EvictionMode = "evict"
 )
 
-// localOrigins defines decision origins that are always passed through.
+// Selection reasons recorded on claims and entries.
+const (
+	ReasonLocal       = "local"
+	ReasonBaseline    = "baseline"
+	ReasonCapacity    = "capacity"
+	ReasonEvicted     = "evicted_bookkeeping"
+	ReasonScore       = "capacity_score"
+	ReasonSelected    = "selected"
+	ReasonDeleted     = "deleted"
+	ReasonUnknown     = "unknown"
+	ReasonUnsupported = "unsupported_type"
+)
+
 var localOrigins = map[string]bool{
 	"crowdsec": true,
 	"cscli":    true,
 }
 
 // IsLocalOrigin returns true if the given origin represents a local decision
-// that should always be passed through regardless of CAPI cap.
+// that is always selected regardless of the nonlocal cap.
 func IsLocalOrigin(origin string) bool {
 	return localOrigins[origin]
 }
 
-// trackedDecision stores minimal info about a CAPI decision for eviction ordering.
-type trackedDecision struct {
-	value     string // IP or CIDR value
-	addedAt   time.Time
-	createdAt time.Time
+// ClaimKey identifies one decision claim. UUID wins when present; otherwise
+// the LAPI decision ID plus provenance. The value is part of the fallback so
+// ID reuse across values cannot release the wrong claim.
+func ClaimKey(d lapi.Decision) string {
+	if d.UUID != "" {
+		return "uuid:" + d.UUID
+	}
+	if d.ID != 0 {
+		return fmt.Sprintf("id:%d|%s|%s|%s", d.ID, d.Origin, d.Scenario, d.Value)
+	}
+	return fmt.Sprintf("anon:%s|%s|%s|%s", d.Origin, d.Scenario, d.Type, d.Value)
 }
 
-// StreamTracker tracks cumulative CAPI decision counts between full syncs
-// and enforces the configured cap on incremental stream updates.
-// Two sets of decisions are tracked separately:
-//   - fullSyncSet: CAPI decisions from the authoritative full sync (always passed through)
-//   - trackedSet: unique nonlocal values accepted from baseline + incrementals
-//
-// By default the cap only applies to incremental additions. Opt-in total mode
-// instead counts unique nonlocal baseline + incremental values together. The
-// default fixes the bug where a full sync
-// returning more CAPI decisions than maxDecisions (e.g., UDM Pro with 20k active vs 15k max)
-// would make capiCount start over the cap, silently dropping all subsequent incrementals.
-// Evictions also only ever replace incremental decisions, never baseline ones.
+// CanonicalValue normalizes IPs and CIDRs so equivalent forms share one
+// entry: IPv6 compression/case, IPv4-mapped IPv6, and CIDR host bits.
+func CanonicalValue(value string) string {
+	if ip := net.ParseIP(value); ip != nil {
+		return ip.String()
+	}
+	if _, ipNet, err := net.ParseCIDR(value); err == nil {
+		return ipNet.String()
+	}
+	return value
+}
+
+// Claim is one decision's provenance record for a value.
+type Claim struct {
+	Key        string    `json:"key"`
+	DecisionID int       `json:"decision_id,omitempty"`
+	UUID       string    `json:"uuid,omitempty"`
+	Origin     string    `json:"origin"`
+	Scenario   string    `json:"scenario,omitempty"`
+	Type       string    `json:"type,omitempty"`
+	Scope      string    `json:"scope,omitempty"`
+	Local      bool      `json:"local"`
+	Baseline   bool      `json:"baseline"`
+	Selected   bool      `json:"selected"`
+	Reason     string    `json:"reason"`
+	Score      int       `json:"score,omitempty"`
+	FirstSeen  time.Time `json:"first_seen"`
+	LastSeen   time.Time `json:"last_seen"`
+	ExpiresAt  time.Time `json:"expires_at,omitempty"`
+
+	decision lapi.Decision
+}
+
+// Entry is the authoritative state for one value.
+type Entry struct {
+	Value           string    `json:"value"`
+	Claims          []Claim   `json:"claims"`
+	Desired         bool      `json:"desired"`
+	Reason          string    `json:"reason"`
+	Pending         bool      `json:"pending"`
+	PendingSince    time.Time `json:"pending_since,omitempty"`
+	PendingAgeSecs  float64   `json:"pending_age_seconds,omitempty"`
+	DeliveredAt     time.Time `json:"delivered_at,omitempty"`
+	VerifiedAt      time.Time `json:"verified_at,omitempty"`
+	VerifiedPresent *bool     `json:"verified_present,omitempty"`
+	FirstSeen       time.Time `json:"first_seen"`
+	LastChange      time.Time `json:"last_change"`
+}
+
+type entry struct {
+	value           string
+	claims          map[string]*Claim
+	pendingSince    time.Time
+	deliveredAt     time.Time
+	verifiedAt      time.Time
+	verifiedPresent *bool
+	firstSeen       time.Time
+	lastChange      time.Time
+}
+
+func (e *entry) desired() bool {
+	for _, c := range e.claims {
+		if c.Selected {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *entry) reason() string {
+	// Most explanatory selected reason first, then the drop reason.
+	for _, want := range []string{ReasonLocal, ReasonBaseline, ReasonSelected} {
+		for _, c := range e.claims {
+			if c.Selected && c.Reason == want {
+				return want
+			}
+		}
+	}
+	for _, c := range e.claims {
+		if c.Selected {
+			return c.Reason
+		}
+	}
+	for _, want := range []string{ReasonEvicted, ReasonScore, ReasonCapacity} {
+		for _, c := range e.claims {
+			if c.Reason == want {
+				return want
+			}
+		}
+	}
+	return ReasonUnknown
+}
+
+func (e *entry) snapshot(now time.Time) Entry {
+	claims := make([]Claim, 0, len(e.claims))
+	for _, c := range e.claims {
+		claims = append(claims, *c)
+	}
+	sort.Slice(claims, func(i, j int) bool { return claims[i].Key < claims[j].Key })
+	out := Entry{
+		Value:           e.value,
+		Claims:          claims,
+		Desired:         e.desired(),
+		Reason:          e.reason(),
+		PendingSince:    e.pendingSince,
+		DeliveredAt:     e.deliveredAt,
+		VerifiedAt:      e.verifiedAt,
+		VerifiedPresent: e.verifiedPresent,
+		FirstSeen:       e.firstSeen,
+		LastChange:      e.lastChange,
+	}
+	if !e.pendingSince.IsZero() {
+		out.Pending = true
+		out.PendingAgeSecs = now.Sub(e.pendingSince).Seconds()
+		if out.PendingAgeSecs < 0 {
+			out.PendingAgeSecs = 0
+		}
+	}
+	return out
+}
+
+// Tombstone records a value whose last selected claim was released, so a
+// duplicate deletion is suppressed and status can explain the removal until
+// read-back verifies absence.
+type Tombstone struct {
+	Value           string    `json:"value"`
+	ReleasedClaims  []string  `json:"released_claims"`
+	Reason          string    `json:"reason"`
+	Pending         bool      `json:"pending"`
+	PendingSince    time.Time `json:"pending_since,omitempty"`
+	PendingAgeSecs  float64   `json:"pending_age_seconds,omitempty"`
+	DeliveredAt     time.Time `json:"delivered_at,omitempty"`
+	VerifiedAt      time.Time `json:"verified_at,omitempty"`
+	VerifiedPresent *bool     `json:"verified_present,omitempty"`
+	DeletedAt       time.Time `json:"deleted_at"`
+}
+
+type tombstone struct {
+	value           string
+	releasedClaims  map[string]struct{}
+	pendingSince    time.Time
+	deliveredAt     time.Time
+	verifiedAt      time.Time
+	verifiedPresent *bool
+	deletedAt       time.Time
+}
+
+func (tb *tombstone) snapshot(now time.Time) Tombstone {
+	keys := make([]string, 0, len(tb.releasedClaims))
+	for k := range tb.releasedClaims {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := Tombstone{
+		Value:           tb.value,
+		ReleasedClaims:  keys,
+		Reason:          ReasonDeleted,
+		PendingSince:    tb.pendingSince,
+		DeliveredAt:     tb.deliveredAt,
+		VerifiedAt:      tb.verifiedAt,
+		VerifiedPresent: tb.verifiedPresent,
+		DeletedAt:       tb.deletedAt,
+	}
+	if !tb.pendingSince.IsZero() {
+		out.Pending = true
+		out.PendingAgeSecs = now.Sub(tb.pendingSince).Seconds()
+		if out.PendingAgeSecs < 0 {
+			out.PendingAgeSecs = 0
+		}
+	}
+	return out
+}
+
+// Snapshot is a point-in-time view of tracker state for status reporting.
+type Snapshot struct {
+	Entries    []Entry     `json:"entries"`
+	Tombstones []Tombstone `json:"tombstones,omitempty"`
+	Metrics    Metrics     `json:"metrics"`
+}
+
+// StreamTracker owns the authoritative claim set for one address family.
 type StreamTracker struct {
 	mu           sync.Mutex
 	maxDecisions int
-	totalCap     bool // opt-in unique nonlocal baseline + incremental accounting
+	totalCap     bool
 	mode         EvictionMode
 	logger       *slog.Logger
+	now          func() time.Time
 
-	// Cumulative count of INCREMENTAL CAPI decisions added since last full sync.
-	// Full sync baseline decisions are NOT counted here — the cap only applies to
-	// incremental additions (fixes #58).
-	capiCount int
+	entries    map[string]*entry
+	tombstones map[string]*tombstone
 
-	// Ordered list of tracked INCREMENTAL CAPI decisions (oldest first) for eviction mode.
-	// Only populated when mode == ModeEvict. Never includes full-sync baseline decisions
-	// so eviction can never remove a baseline decision (fixes #57).
-	tracked []trackedDecision
-
-	// Set of all currently tracked CAPI decision values for deduplication (baseline + incremental).
-	trackedSet map[string]struct{}
-
-	// Set of CAPI decision values from the authoritative full sync.
-	// These are not counted in capiCount and are never subject to eviction.
-	fullSyncSet map[string]struct{}
-
-
-	// Metrics (atomic for lock-free reads from metrics endpoint)
 	decisionsPassed  atomic.Int64
 	decisionsDropped atomic.Int64
 	evictions        atomic.Int64
 	fullSyncs        atomic.Int64
-	lastFullSync     atomic.Int64 // unix timestamp
+	lastFullSync     atomic.Int64
 }
 
-// Metrics contains stream tracker statistics for the metrics endpoint.
+// Metrics contains stream tracker statistics. Counts are derived from the
+// claim set at read time.
 type Metrics struct {
-	DecisionsPassed  int64
-	DecisionsDropped int64
-	Evictions        int64
-	FullSyncs        int64
-	LastFullSync     int64
-	CAPICount        int // INCREMENTAL CAPI count (additions since last full sync)
-	BaseCount        int // Full-sync baseline CAPI decisions (authoritative set)
-	MaxDecisions     int
-	EvictionMode     string
+	DecisionsPassed  int64  `json:"decisions_passed"`
+	DecisionsDropped int64  `json:"decisions_dropped"`
+	Evictions        int64  `json:"evictions"`
+	FullSyncs        int64  `json:"full_syncs"`
+	LastFullSync     int64  `json:"last_full_sync"`
+	CAPICount        int    `json:"capi_count"` // selected incremental nonlocal values (default scope)
+	BaseCount        int    `json:"base_count"` // selected baseline nonlocal values
+	MaxDecisions     int    `json:"max_decisions"`
+	EvictionMode     string `json:"eviction_mode"`
+	Entries          int    `json:"entries"`
+	Claims           int    `json:"claims"`
+	Desired          int    `json:"desired"`
+	Pending          int    `json:"pending"`
+	DroppedCapacity  int    `json:"dropped_capacity"`
+	Tombstones       int    `json:"tombstones"`
 }
 
-// New creates a new StreamTracker.
+// New creates a StreamTracker.
 func New(maxDecisions int, mode EvictionMode, logger *slog.Logger) *StreamTracker {
 	return NewWithScope(maxDecisions, mode, false, logger)
 }
@@ -123,241 +307,623 @@ func NewWithScope(maxDecisions int, mode EvictionMode, totalCap bool, logger *sl
 	if mode == "" {
 		mode = ModeCap
 	}
+	if logger == nil {
+		logger = slog.Default()
+	}
 	return &StreamTracker{
 		maxDecisions: maxDecisions,
 		totalCap:     totalCap,
 		mode:         mode,
 		logger:       logger,
-		trackedSet:   make(map[string]struct{}),
-		fullSyncSet:  make(map[string]struct{}),
+		now:          time.Now,
+		entries:      make(map[string]*entry),
+		tombstones:   make(map[string]*tombstone),
 	}
 }
 
-// Reset clears all tracking state. Called on full sync (startup=true).
+// Reset clears all tracking state.
 func (t *StreamTracker) Reset() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-
-	t.capiCount = 0
-	t.tracked = nil
-	t.trackedSet = make(map[string]struct{})
-	t.fullSyncSet = make(map[string]struct{})
+	t.entries = make(map[string]*entry)
+	t.tombstones = make(map[string]*tombstone)
 	t.fullSyncs.Add(1)
-	t.lastFullSync.Store(time.Now().Unix())
-
+	t.lastFullSync.Store(t.now().Unix())
 	t.logger.Info("stream tracker reset (full sync)")
 }
 
-// FilterStreamDecisions processes a batch of incremental stream decisions,
-// enforcing the CAPI cap while always passing through local decisions.
-// It modifies the stream in place and returns the filtered new decisions.
-//
-// Deleted decisions are also tracked: when a CAPI decision is deleted,
-// the cumulative count is decremented, freeing capacity for new decisions.
-//
-// Eviction is bookkeeping only: an evicted value is removed from the tracker
-// but NO deletion is sent downstream, so it stays in the bouncer's ipset until
-// it expires or the next full sync rescores the set. Sending deletions by
-// value would be unsafe: the deduplicated stream does not show the sidecar
-// every active local decision, so a synthesized deletion could remove the
-// ipset entry of a local ban the tracker never observed (issue #81).
-//
-// No tracked cap bounds downstream occupancy: local bans are never tracked,
-// and in evict mode evicted-but-unexpired values also remain downstream until
-// they expire or the next full sync. cap_scope "total" bounds only the
-// nonlocal values this tracker admits, never what the kernel holds.
-func (t *StreamTracker) FilterStreamDecisions(stream *lapi.DecisionStream) []lapi.Decision {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	// Process deletions first — free up capacity
-	for _, d := range stream.Deleted {
-		if !IsLocalOrigin(d.Origin) {
-			t.removeTracked(d.Value)
+func (t *StreamTracker) entryFor(value string, now time.Time) *entry {
+	value = CanonicalValue(value)
+	e, ok := t.entries[value]
+	if !ok {
+		e = &entry{
+			value:      value,
+			claims:     make(map[string]*Claim),
+			firstSeen:  now,
+			lastChange: now,
 		}
+		t.entries[value] = e
+		// A live value supersedes any removal tombstone.
+		delete(t.tombstones, value)
 	}
-
-	// Filter new decisions
-	var kept []lapi.Decision
-	for _, d := range stream.New {
-		if IsLocalOrigin(d.Origin) {
-			// Local decisions always pass through
-			kept = append(kept, d)
-			t.decisionsPassed.Add(1)
-			continue
-		}
-
-		// Re-issued decision for a value already passed downstream (full-sync
-		// baseline or tracked incremental): it occupies no new slot, so it
-		// passes without consuming cap. Dropping it at cap would let the older
-		// decision expire later and remove a value that is still meant to be
-		// loaded (issue #81).
-		if _, alreadyLoaded := t.trackedSet[d.Value]; alreadyLoaded {
-			kept = append(kept, d)
-			t.decisionsPassed.Add(1)
-			continue
-		}
-
-		// Total mode counts unique nonlocal values from BOTH sets. Set-derived
-		// occupancy makes repeated/unknown deletions harmless to admission.
-		count := t.capiCount
-		if t.totalCap {
-			count = len(t.trackedSet)
-		}
-		// Genuinely new CAPI/community decision: check the selected budget.
-		if count < t.maxDecisions {
-			// Under cap — pass through
-			kept = append(kept, d)
-			t.addTracked(d)
-			t.decisionsPassed.Add(1)
-		} else if t.mode == ModeEvict && !t.totalCap {
-			// At cap in evict mode — replace oldest in the tracker. The evicted
-			// value is NOT deleted downstream; see the function comment.
-			if t.evictOldest() {
-				kept = append(kept, d)
-				t.addTracked(d)
-				t.decisionsPassed.Add(1)
-				t.evictions.Add(1)
-			} else {
-				// Nothing to evict (shouldn't happen if capiCount > 0)
-				t.decisionsDropped.Add(1)
-				t.logger.Debug("stream cap: dropped CAPI decision (evict failed)",
-					"value", d.Value,
-					"capi_count", t.capiCount,
-					"max", t.maxDecisions,
-				)
-			}
-		} else {
-			// At cap in cap mode — drop
-			t.decisionsDropped.Add(1)
-			t.logger.Debug("stream cap: dropped CAPI decision",
-				"value", d.Value,
-				"capi_count", t.capiCount,
-				"max", t.maxDecisions,
-			)
-		}
-	}
-
-	return kept
+	return e
 }
 
-// addTracked adds a CAPI decision to the tracking state.
-func (t *StreamTracker) addTracked(d lapi.Decision) {
-	// Don't double-count if we already track this value
-	if _, exists := t.trackedSet[d.Value]; exists {
-		return
+func claimFrom(d lapi.Decision, baseline, selected bool, reason string, now time.Time) *Claim {
+	c := &Claim{
+		Key:        ClaimKey(d),
+		DecisionID: d.ID,
+		UUID:       d.UUID,
+		Origin:     d.Origin,
+		Scenario:   d.Scenario,
+		Type:       d.Type,
+		Scope:      d.Scope,
+		Local:      IsLocalOrigin(d.Origin),
+		Baseline:   baseline,
+		Selected:   selected,
+		Reason:     reason,
+		Score:      d.Score,
+		FirstSeen:  now,
+		LastSeen:   now,
+		decision:   d,
 	}
-
-	t.capiCount++
-	t.trackedSet[d.Value] = struct{}{}
-
-	if t.mode == ModeEvict {
-		t.tracked = append(t.tracked, trackedDecision{
-			value:     d.Value,
-			addedAt:   time.Now(),
-			createdAt: d.ParsedCreated,
-		})
+	if d.ParsedDuration > 0 {
+		c.ExpiresAt = now.Add(d.ParsedDuration)
 	}
+	return c
 }
 
-// removeTracked removes a CAPI decision from tracking (called on deletion).
-// If the decision was part of the full-sync baseline, only the dedup set is updated
-// (capiCount is not decremented since baseline decisions are not counted).
-// If the decision was an incremental addition, capiCount is decremented.
-func (t *StreamTracker) removeTracked(value string) {
-	if _, exists := t.trackedSet[value]; !exists {
-		return
-	}
-
-	delete(t.trackedSet, value)
-
-	// Only decrement capiCount if this was an incremental, not a baseline decision
-	if _, isBaseline := t.fullSyncSet[value]; isBaseline {
-		delete(t.fullSyncSet, value)
+func (t *StreamTracker) upsertClaim(d lapi.Decision, baseline, selected bool, reason string, now time.Time) (*entry, *Claim) {
+	e := t.entryFor(d.Value, now)
+	key := ClaimKey(d)
+	c, ok := e.claims[key]
+	if !ok {
+		c = claimFrom(d, baseline, selected, reason, now)
+		e.claims[key] = c
 	} else {
-		t.capiCount--
-		if t.capiCount < 0 {
-			t.capiCount = 0
+		c.LastSeen = now
+		c.Score = d.Score
+		c.decision = d
+		if d.ParsedDuration > 0 {
+			c.ExpiresAt = now.Add(d.ParsedDuration)
+		}
+		if baseline {
+			c.Baseline = true
+		}
+		// Selection only ever upgrades here; eviction and deletion are the
+		// explicit downgrade paths.
+		if selected && !c.Selected {
+			c.Selected = true
+			c.Reason = reason
 		}
 	}
+	e.lastChange = now
+	return e, c
+}
 
-	if t.mode == ModeEvict {
-		for i, td := range t.tracked {
-			if td.value == value {
-				t.tracked = append(t.tracked[:i], t.tracked[i+1:]...)
-				break
+// markPending records a desired-state transition that read-back has not yet
+// verified. The earliest pending timestamp wins so age measures the oldest
+// unverified transition.
+func (e *entry) markPending(now time.Time) {
+	if e.pendingSince.IsZero() {
+		e.pendingSince = now
+	}
+	e.lastChange = now
+}
+
+// budgetUsed derives cap occupancy from the claim set. Default scope counts
+// unique values with a selected incremental nonlocal claim and no selected
+// baseline/local claim. Total scope counts every unique selected nonlocal
+// value. Local values never consume budget.
+func (t *StreamTracker) budgetUsed() int {
+	used := 0
+	for _, e := range t.entries {
+		var selectedNonlocal, selectedBaseline, selectedLocal, selectedIncremental bool
+		for _, c := range e.claims {
+			if !c.Selected {
+				continue
+			}
+			if c.Local {
+				selectedLocal = true
+				continue
+			}
+			selectedNonlocal = true
+			if c.Baseline {
+				selectedBaseline = true
+			} else {
+				selectedIncremental = true
+			}
+		}
+		if selectedLocal || !selectedNonlocal {
+			continue
+		}
+		if t.totalCap {
+			used++
+		} else if selectedIncremental && !selectedBaseline {
+			used++
+		}
+	}
+	return used
+}
+
+func (t *StreamTracker) counts() (capiCount, baseCount, claims, desired, pending, dropped int) {
+	for _, e := range t.entries {
+		claims += len(e.claims)
+		if e.desired() {
+			desired++
+		} else {
+			dropped++
+		}
+		if !e.pendingSince.IsZero() {
+			pending++
+		}
+		var selectedNonlocal, selectedBaseline, selectedLocal, selectedIncremental bool
+		for _, c := range e.claims {
+			if !c.Selected || c.Local {
+				if c.Selected && c.Local {
+					selectedLocal = true
+				}
+				continue
+			}
+			selectedNonlocal = true
+			if c.Baseline {
+				selectedBaseline = true
+			} else {
+				selectedIncremental = true
+			}
+		}
+		if selectedBaseline && !selectedLocal {
+			baseCount++
+		}
+		if selectedNonlocal && selectedIncremental && !selectedBaseline && !selectedLocal {
+			capiCount++
+		}
+	}
+	for _, tb := range t.tombstones {
+		if !tb.pendingSince.IsZero() {
+			pending++
+		}
+	}
+	return
+}
+
+// evictOldest rotates the oldest selected incremental nonlocal claim out of
+// selection. Bookkeeping only: no downstream deletion is synthesized, so a
+// value that may also enforce a hidden local ban stays in the ipset until it
+// expires or the next full sync (issue #81).
+func (t *StreamTracker) evictOldest(now time.Time) bool {
+	var victim *entry
+	var victimClaim *Claim
+	for _, e := range t.entries {
+		// Only evict where it actually frees a budget slot: the entry is
+		// desired solely by one selected incremental nonlocal claim.
+		selected := 0
+		for _, c := range e.claims {
+			if c.Selected {
+				selected++
+			}
+		}
+		if selected != 1 {
+			continue
+		}
+		for _, c := range e.claims {
+			if !c.Selected || c.Local || c.Baseline {
+				continue
+			}
+			if victimClaim == nil || c.FirstSeen.Before(victimClaim.FirstSeen) ||
+				(c.FirstSeen.Equal(victimClaim.FirstSeen) && c.Key < victimClaim.Key) {
+				victim, victimClaim = e, c
 			}
 		}
 	}
-}
-
-// evictOldest removes the oldest tracked CAPI decision to make room for a new one.
-// Returns true if a decision was evicted, false if nothing to evict.
-func (t *StreamTracker) evictOldest() bool {
-	if len(t.tracked) == 0 {
+	if victimClaim == nil {
 		return false
 	}
-
-	oldest := t.tracked[0]
-	t.tracked = t.tracked[1:]
-	delete(t.trackedSet, oldest.value)
-	t.capiCount--
-
-	t.logger.Debug("stream cap: evicted oldest CAPI decision",
-		"value", oldest.value,
-		"age", time.Since(oldest.addedAt).Round(time.Second),
-	)
-
+	victimClaim.Selected = false
+	victimClaim.Reason = ReasonEvicted
+	victim.lastChange = now
+	if !victim.desired() {
+		// Desired off, but enforcement may still be present downstream.
+		// That divergence is pending until read-back or full sync settles it.
+		victim.markPending(now)
+	}
+	t.logger.Debug("stream cap: evicted oldest nonlocal claim",
+		"value", victim.value, "claim", victimClaim.Key)
 	return true
 }
 
-// SetCapFromFullSync records the CAPI decisions from a full sync response as the
-// authoritative baseline. In default incremental mode these values do not count
-// against the incremental cap. Opt-in total mode counts them through trackedSet.
-// The default ensures that when a full sync returns more CAPI
-// decisions than maxDecisions (e.g., UDM Pro with 20k active vs 15k max), subsequent
-// incremental decisions are not silently dropped (fixes #58).
-func (t *StreamTracker) SetCapFromFullSync(capiDecisions []lapi.Decision) {
+// releaseClaim removes one claim. It reports whether a downstream deletion
+// should be sent: only when the released claim was selected and no selected
+// claim remains. Remaining unselected claims keep the entry for explanation
+// but do not keep enforcement.
+func (t *StreamTracker) releaseClaim(d lapi.Decision, now time.Time) (sendDeletion bool, refresh *lapi.Decision) {
+	key := ClaimKey(d)
+	value := CanonicalValue(d.Value)
+	e, ok := t.entries[value]
+	if !ok {
+		// Unknown value. A duplicate of an already-released claim is
+		// suppressed; a genuinely unknown upstream deletion passes through
+		// exactly as before claims existed.
+		if tb, seen := t.tombstones[value]; seen {
+			if _, dup := tb.releasedClaims[key]; dup {
+				return false, nil
+			}
+			tb.releasedClaims[key] = struct{}{}
+			return false, nil
+		}
+		// Never delivered by this sidecar (or delivered before a restart):
+		// a value deletion could remove a hidden local or foreign entry.
+		// Hold it, record it, and let kernel timeout or full sync settle it.
+		t.tombstones[value] = &tombstone{
+			value:          value,
+			releasedClaims: map[string]struct{}{key: {}},
+			pendingSince:   now,
+			deletedAt:      now,
+		}
+		return false, nil
+	}
+	c, ok := e.claims[key]
+	if !ok {
+		// Known value, unknown claim. The deduplicated stream can hide
+		// claims, so this deletion may belong to a claim we never saw.
+		// Hold it exactly like an unknown value, whether or not a
+		// selected claim remains: sending a value deletion for a claim
+		// this sidecar never observed could remove a hidden local or
+		// foreign entry, including when every visible claim is dropped.
+		t.logger.Debug("stream: holding deletion for unknown claim on known value",
+			"value", d.Value, "claim", key, "desired", e.desired())
+		return false, nil
+	}
+	wasSelected := c.Selected
+	delete(e.claims, key)
+	e.lastChange = now
+	if len(e.claims) == 0 {
+		delete(t.entries, value)
+		if wasSelected {
+			t.tombstones[value] = &tombstone{
+				value:          value,
+				releasedClaims: map[string]struct{}{key: {}},
+				pendingSince:   now,
+				deletedAt:      now,
+			}
+			return true, nil
+		}
+		return false, nil
+	}
+	if wasSelected && !e.desired() {
+		e.markPending(now)
+		return true, nil
+	}
+	if wasSelected && e.desired() {
+		// Refresh the surviving claim with its remaining duration so the
+		// kernel timeout tracks the survivor, not the deleted claim.
+		for _, survivor := range e.claims {
+			if survivor.Selected {
+				d := survivor.decision
+				if !survivor.ExpiresAt.IsZero() {
+					remaining := survivor.ExpiresAt.Sub(now)
+					if remaining <= 0 {
+						return false, nil
+					}
+					d.Duration = remaining.Round(time.Second).String()
+					d.ParsedDuration = remaining
+				}
+				return false, &d
+			}
+		}
+	}
+	return false, nil
+}
+
+// FilterStream processes an incremental batch and returns the new decisions
+// to deliver downstream plus the deletions to deliver. Deletions are filtered
+// by claim ownership: a deletion that releases one claim while another
+// selected claim remains is not sent downstream.
+func (t *StreamTracker) FilterStream(stream *lapi.DecisionStream) (kept, deleted []lapi.Decision) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	now := t.now()
+	t.pruneExpired(now)
 
-	// Reset incremental tracking state
-	t.capiCount = 0
-	t.tracked = nil
-	t.trackedSet = make(map[string]struct{})
-	t.fullSyncSet = make(map[string]struct{})
-
-	// Populate the baseline set from the full sync response
-	// These are NOT counted in capiCount — they're authoritative and always passed through
-	for _, d := range capiDecisions {
-		if !IsLocalOrigin(d.Origin) {
-			t.fullSyncSet[d.Value] = struct{}{}
-			t.trackedSet[d.Value] = struct{}{}
+	newValues := make(map[string]struct{}, len(stream.New))
+	for _, d := range stream.New {
+		newValues[CanonicalValue(d.Value)] = struct{}{}
+	}
+	for _, d := range stream.Deleted {
+		send, refresh := t.releaseClaim(d, now)
+		if _, readded := newValues[CanonicalValue(d.Value)]; readded {
+			// Delete+new in one batch: the new decision refreshes the
+			// value; sending the deletion risks downstream ordering
+			// removing the refreshed entry.
+			send = false
+			refresh = nil
+		}
+		if send {
+			deleted = append(deleted, d)
+		}
+		if refresh != nil {
+			kept = append(kept, *refresh)
 		}
 	}
 
-	t.logger.Info("stream tracker initialized from full sync",
-		"base_capi_count", len(t.fullSyncSet),
-		"max_incrementals", t.maxDecisions,
-	)
+	used := t.budgetUsed()
+	for _, d := range stream.New {
+		if d.Simulated || (d.Type != "" && d.Type != "ban") {
+			// Recorded for explanation, never selected: only ban
+			// decisions hold an ipset claim. Forwarded unchanged to
+			// preserve existing downstream behavior.
+			t.upsertClaim(d, false, false, ReasonUnsupported, now)
+			kept = append(kept, d)
+			t.decisionsPassed.Add(1)
+			continue
+		}
+		if IsLocalOrigin(d.Origin) {
+			e, _ := t.upsertClaim(d, false, true, ReasonLocal, now)
+			e.markPending(now)
+			kept = append(kept, d)
+			t.decisionsPassed.Add(1)
+			continue
+		}
+
+		if e, ok := t.entries[CanonicalValue(d.Value)]; ok && e.desired() {
+			// Already desired via another claim: this claim rides along
+			// selected and consumes no new budget slot. Dropping it would
+			// let the older claim expire and remove a value still meant
+			// to be enforced.
+			ent, _ := t.upsertClaim(d, false, true, ReasonSelected, now)
+			ent.markPending(now)
+			kept = append(kept, d)
+			t.decisionsPassed.Add(1)
+			continue
+		}
+
+		if used < t.maxDecisions {
+			e, _ := t.upsertClaim(d, false, true, ReasonSelected, now)
+			e.markPending(now)
+			used++
+			kept = append(kept, d)
+			t.decisionsPassed.Add(1)
+			continue
+		}
+
+		if t.mode == ModeEvict && !t.totalCap && t.evictOldest(now) {
+			e, _ := t.upsertClaim(d, false, true, ReasonSelected, now)
+			e.markPending(now)
+			kept = append(kept, d)
+			t.decisionsPassed.Add(1)
+			t.evictions.Add(1)
+			continue
+		}
+
+		// At cap: record the claim as dropped so status/why can explain it.
+		t.upsertClaim(d, false, false, ReasonCapacity, now)
+		t.decisionsDropped.Add(1)
+		t.logger.Debug("stream cap: dropped nonlocal decision",
+			"value", d.Value, "max", t.maxDecisions)
+	}
+	return kept, deleted
 }
 
-// GetMetrics returns the current tracker metrics.
-func (t *StreamTracker) GetMetrics() Metrics {
-	t.mu.Lock()
-	capiCount := t.capiCount
-	baseCount := len(t.fullSyncSet)
-	t.mu.Unlock()
+// FilterStreamDecisions is the legacy wrapper returning only kept decisions.
+func (t *StreamTracker) FilterStreamDecisions(stream *lapi.DecisionStream) []lapi.Decision {
+	kept, _ := t.FilterStream(stream)
+	return kept
+}
 
+// ReplaceBaseline installs a full-sync snapshot as the authoritative claim
+// set. selected decisions are desired; dropped decisions are recorded as
+// capacity_score claims so why can explain them. Baseline nonlocal claims do
+// not consume the incremental budget in default scope.
+func (t *StreamTracker) ReplaceBaseline(selected, dropped []lapi.Decision) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := t.now()
+	t.entries = make(map[string]*entry)
+	t.tombstones = make(map[string]*tombstone)
+	for _, d := range dropped {
+		reason := ReasonScore
+		if IsLocalOrigin(d.Origin) {
+			// A local decision dropped by scoring is a configuration
+			// emergency, but the snapshot is still recorded faithfully.
+			reason = ReasonScore
+		}
+		t.upsertClaim(d, true, false, reason, now)
+	}
+	for _, d := range selected {
+		reason := ReasonBaseline
+		if IsLocalOrigin(d.Origin) {
+			reason = ReasonLocal
+		}
+		e, _ := t.upsertClaim(d, true, true, reason, now)
+		e.markPending(now)
+	}
+	t.fullSyncs.Add(1)
+	t.lastFullSync.Store(now.Unix())
+	capi, base, _, desired, _, _ := t.counts()
+	t.logger.Info("stream tracker initialized from full sync",
+		"desired", desired, "base_nonlocal", base, "incremental_nonlocal", capi,
+		"max_incrementals", t.maxDecisions)
+}
+
+// SetCapFromFullSync records selected full-sync decisions as the baseline.
+func (t *StreamTracker) SetCapFromFullSync(decisions []lapi.Decision) {
+	t.ReplaceBaseline(decisions, nil)
+}
+
+// pruneExpired releases claims whose derived expiry has passed. Expiry
+// never synthesizes a downstream deletion; the kernel timeout and the next
+// full sync settle enforcement.
+func (t *StreamTracker) pruneExpired(now time.Time) {
+	for value, e := range t.entries {
+		changed := false
+		for key, c := range e.claims {
+			if !c.ExpiresAt.IsZero() && !c.ExpiresAt.After(now) {
+				delete(e.claims, key)
+				changed = true
+			}
+		}
+		if !changed {
+			continue
+		}
+		e.lastChange = now
+		if len(e.claims) == 0 {
+			delete(t.entries, value)
+		} else if !e.desired() {
+			e.markPending(now)
+		}
+	}
+}
+
+// MarkDelivered records successful delivery of a downstream response.
+// Pending clears only on read-back verification, never on delivery.
+func (t *StreamTracker) MarkDelivered(newValues, deletedValues []string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := t.now()
+	for _, v := range newValues {
+		if e, ok := t.entries[CanonicalValue(v)]; ok {
+			e.deliveredAt = now
+		}
+	}
+	for _, v := range deletedValues {
+		value := CanonicalValue(v)
+		if e, ok := t.entries[value]; ok {
+			e.deliveredAt = now
+		}
+		if tb, ok := t.tombstones[value]; ok {
+			tb.deliveredAt = now
+		}
+	}
+}
+
+// DesiredValues returns the sorted desired value set.
+func (t *StreamTracker) DesiredValues() []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	values := make([]string, 0, len(t.entries))
+	for _, e := range t.entries {
+		if e.desired() {
+			values = append(values, e.value)
+		}
+	}
+	sort.Strings(values)
+	return values
+}
+
+// Lookup returns the entry or tombstone for a value, if known.
+func (t *StreamTracker) Lookup(value string) (Entry, *Tombstone, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := t.now()
+	t.pruneExpired(now)
+	value = CanonicalValue(value)
+	if e, ok := t.entries[value]; ok {
+		return e.snapshot(now), nil, true
+	}
+	if tb, ok := t.tombstones[value]; ok {
+		snap := tb.snapshot(now)
+		return Entry{Value: value, Reason: ReasonDeleted}, &snap, true
+	}
+	return Entry{Value: value, Reason: ReasonUnknown}, nil, false
+}
+
+// Snapshot returns all entries and tombstones, sorted by value.
+func (t *StreamTracker) Snapshot() Snapshot {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := t.now()
+	t.pruneExpired(now)
+	snap := Snapshot{Metrics: t.metricsLocked()}
+	for _, e := range t.entries {
+		snap.Entries = append(snap.Entries, e.snapshot(now))
+	}
+	for _, tb := range t.tombstones {
+		snap.Tombstones = append(snap.Tombstones, tb.snapshot(now))
+	}
+	sort.Slice(snap.Entries, func(i, j int) bool { return snap.Entries[i].Value < snap.Entries[j].Value })
+	sort.Slice(snap.Tombstones, func(i, j int) bool { return snap.Tombstones[i].Value < snap.Tombstones[j].Value })
+	return snap
+}
+
+// ApplyReadBack records an ipset read-back: present is the managed set's
+// actual membership. Desired entries found present and tombstones found
+// absent stop pending and become verified. Divergence stays pending.
+// Foreign members are the caller's to report; nothing is deleted here.
+func (t *StreamTracker) ApplyReadBack(present map[string]struct{}) (missing, foreign []string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := t.now()
+	canonicalPresent := make(map[string]struct{}, len(present))
+	for v := range present {
+		canonicalPresent[CanonicalValue(v)] = struct{}{}
+	}
+	present = canonicalPresent
+	desired := make(map[string]struct{})
+	for _, e := range t.entries {
+		if !e.desired() {
+			_, found := present[e.value]
+			e.verifiedAt = now
+			e.verifiedPresent = &found
+			if !found {
+				e.pendingSince = time.Time{}
+			}
+			continue
+		}
+		desired[e.value] = struct{}{}
+		_, found := present[e.value]
+		e.verifiedAt = now
+		e.verifiedPresent = &found
+		if found {
+			e.pendingSince = time.Time{}
+		} else {
+			missing = append(missing, e.value)
+			if e.pendingSince.IsZero() {
+				e.pendingSince = now
+			}
+		}
+	}
+	for _, tb := range t.tombstones {
+		_, found := present[tb.value]
+		tb.verifiedAt = now
+		tb.verifiedPresent = &found
+		if !found {
+			tb.pendingSince = time.Time{}
+		}
+	}
+	for value := range present {
+		if _, ok := desired[value]; !ok {
+			foreign = append(foreign, value)
+		}
+	}
+	sort.Strings(missing)
+	sort.Strings(foreign)
+	return missing, foreign
+}
+
+func (t *StreamTracker) metricsLocked() Metrics {
+	capi, base, claims, desired, pending, dropped := t.counts()
 	return Metrics{
 		DecisionsPassed:  t.decisionsPassed.Load(),
 		DecisionsDropped: t.decisionsDropped.Load(),
 		Evictions:        t.evictions.Load(),
 		FullSyncs:        t.fullSyncs.Load(),
 		LastFullSync:     t.lastFullSync.Load(),
-		CAPICount:        capiCount,
-		BaseCount:        baseCount,
+		CAPICount:        capi,
+		BaseCount:        base,
 		MaxDecisions:     t.maxDecisions,
 		EvictionMode:     string(t.mode),
+		Entries:          len(t.entries),
+		Claims:           claims,
+		Desired:          desired,
+		Pending:          pending,
+		DroppedCapacity:  dropped,
+		Tombstones:       len(t.tombstones),
 	}
+}
+
+// GetMetrics returns current tracker metrics, derived from the claim set.
+func (t *StreamTracker) GetMetrics() Metrics {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.metricsLocked()
 }

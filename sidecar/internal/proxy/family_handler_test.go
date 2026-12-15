@@ -26,7 +26,7 @@ func TestScoreAndCapPerFamily(t *testing.T) {
 		{Value: "2001:db8::3", Origin: "CAPI", Type: "ban", Scenario: "ssh-bf"},
 	}
 
-	kept, stats := h.scoreAndCapPerFamily(decisions)
+	kept, _, stats := h.scoreAndCapPerFamily(decisions)
 
 	var keptV4, keptV6 int
 	for _, d := range kept {

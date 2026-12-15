@@ -79,7 +79,7 @@ MEM_AVAIL=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)
 MEM_AVAIL="${MEM_AVAIL:-0}"
 IPSET_COUNT=$(ipset list "$IPSET_NAME" -t 2>/dev/null | awk '/^Number of entries:/{print $NF}')
 IPSET_COUNT="${IPSET_COUNT:-0}"
-IPSET_MAXELEM=$(ipset list "$IPSET_NAME" -t 2>/dev/null | awk '/^Maxelem:/{print $NF}')
+IPSET_MAXELEM=$(ipset list "$IPSET_NAME" -t 2>/dev/null | awk '/^Maxelem:/{print $NF} /^Header:/{for(i=1;i<=NF;i++) if($i=="maxelem") print $(i+1)}')
 IPSET_MAXELEM="${IPSET_MAXELEM:-0}"
 BOUNCER_ACTIVE=$(systemctl is-active crowdsec-firewall-bouncer 2>/dev/null)
 
@@ -170,7 +170,7 @@ fi
 if ipset list "$IPSET_V6_NAME" >/dev/null 2>&1; then
     IPSET6_COUNT=$(ipset list "$IPSET_V6_NAME" -t 2>/dev/null | awk '/^Number of entries:/{print $NF}')
     IPSET6_COUNT="${IPSET6_COUNT:-0}"
-    IPSET6_MAXELEM=$(ipset list "$IPSET_V6_NAME" -t 2>/dev/null | awk '/^Maxelem:/{print $NF}')
+    IPSET6_MAXELEM=$(ipset list "$IPSET_V6_NAME" -t 2>/dev/null | awk '/^Maxelem:/{print $NF} /^Header:/{for(i=1;i<=NF;i++) if($i=="maxelem") print $(i+1)}')
     IPSET6_MAXELEM="${IPSET6_MAXELEM:-0}"
     if [ "$IPSET6_MAXELEM" -gt 0 ]; then
         CAPACITY6_USED=$((IPSET6_COUNT * 100 / IPSET6_MAXELEM))

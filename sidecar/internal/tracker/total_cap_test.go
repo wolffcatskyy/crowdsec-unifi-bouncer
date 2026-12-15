@@ -16,7 +16,7 @@ func TestTotalCapBaselineRefreshDeletionAndTail(t *testing.T) {
 	tr := NewWithScope(2, ModeCap, true, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	a, b, c, d := remoteTotal(1, "192.0.2.1"), remoteTotal(2, "192.0.2.2"), remoteTotal(3, "192.0.2.3"), remoteTotal(4, "192.0.2.4")
 	tr.SetCapFromFullSync([]lapi.Decision{a, b, a})
-	if len(tr.trackedSet) != 2 {
+	if len(tr.DesiredValues()) != 2 {
 		t.Fatal("baseline must count unique values")
 	}
 	// c represents a value truncated by the scorer and later reissued.
@@ -26,17 +26,17 @@ func TestTotalCapBaselineRefreshDeletionAndTail(t *testing.T) {
 	}
 	// Unknown/duplicate deletions must not invent free slots.
 	tr.FilterStreamDecisions(&lapi.DecisionStream{Deleted: []lapi.Decision{c, c}, New: []lapi.Decision{d}})
-	if len(tr.trackedSet) != 2 {
+	if len(tr.DesiredValues()) != 2 {
 		t.Fatal("unknown deletion changed occupancy")
 	}
 	kept = tr.FilterStreamDecisions(&lapi.DecisionStream{Deleted: []lapi.Decision{a, a}, New: []lapi.Decision{c, d}})
-	if len(kept) != 1 || kept[0].Value != c.Value || len(tr.trackedSet) != 2 {
+	if len(kept) != 1 || kept[0].Value != c.Value || len(tr.DesiredValues()) != 2 {
 		t.Fatalf("one expiry must free exactly one slot: %+v", kept)
 	}
 	// Local values remain outside nonlocal accounting and always pass.
 	local := lapi.Decision{ID: 9, Origin: "cscli", Value: "192.0.2.9", Scope: "Ip", Type: "ban"}
 	kept = tr.FilterStreamDecisions(&lapi.DecisionStream{New: []lapi.Decision{local}})
-	if len(kept) != 1 || len(tr.trackedSet) != 2 {
+	if len(kept) != 1 || len(tr.DesiredValues()) != 3 {
 		t.Fatal("local priority/count changed")
 	}
 }

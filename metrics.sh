@@ -129,9 +129,9 @@ collect_metrics() {
     local ipset_entries=0
     local ipset_maxelem=0
 
-    if ipset list "$IPSET_NAME" -t 2>/dev/null | grep -q "^Name:"; then
+    if ipset list "$IPSET_NAME" -t 2>/dev/null | grep "^Name:" >/dev/null; then
         ipset_entries=$(ipset list "$IPSET_NAME" -t 2>/dev/null | awk '/^Number of entries:/{print $NF}')
-        ipset_maxelem=$(ipset list "$IPSET_NAME" -t 2>/dev/null | awk '/^Maxelem:/{print $NF}')
+        ipset_maxelem=$(ipset list "$IPSET_NAME" -t 2>/dev/null | awk '/^Maxelem:/{print $NF} /^Header:/{for(i=1;i<=NF;i++) if($i=="maxelem") print $(i+1)}')
     fi
     ipset_entries="${ipset_entries:-0}"
     ipset_maxelem="${ipset_maxelem:-0}"
@@ -160,9 +160,9 @@ collect_metrics() {
     local input6_rule_present=0
     local forward6_rule_present=0
 
-    if ipset list "$IPSET_V6_NAME" -t 2>/dev/null | grep -q "^Name:"; then
+    if ipset list "$IPSET_V6_NAME" -t 2>/dev/null | grep "^Name:" >/dev/null; then
         ipset6_entries=$(ipset list "$IPSET_V6_NAME" -t 2>/dev/null | awk '/^Number of entries:/{print $NF}')
-        ipset6_maxelem=$(ipset list "$IPSET_V6_NAME" -t 2>/dev/null | awk '/^Maxelem:/{print $NF}')
+        ipset6_maxelem=$(ipset list "$IPSET_V6_NAME" -t 2>/dev/null | awk '/^Maxelem:/{print $NF} /^Header:/{for(i=1;i<=NF;i++) if($i=="maxelem") print $(i+1)}')
         if command -v ip6tables >/dev/null 2>&1; then
             if ip6tables -C INPUT -m set --match-set "$IPSET_V6_NAME" src -j DROP 2>/dev/null; then
                 input6_rule_present=1

@@ -597,3 +597,32 @@ func TestLoadCapScope(t *testing.T) {
 		})
 	}
 }
+
+func TestReadBackConfigDefaultsAndDisable(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, body string) string {
+		p := dir + "/" + name
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	base := "listen_addr: \"127.0.0.1:8081\"\nupstream_lapi_url: \"http://127.0.0.1:8080\"\nupstream_lapi_key: \"k\"\n"
+	cfg, err := Load(write("a.yaml", base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ReadBack.Interval != 60*time.Second || cfg.ReadBack.IPSetV4 != "crowdsec-blacklists" || cfg.ReadBack.IPSetV6 != "crowdsec6-blacklists" {
+		t.Fatalf("read_back defaults=%+v", cfg.ReadBack)
+	}
+	cfg, err = Load(write("b.yaml", base+"read_back:\n  interval: 0s\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ReadBack.Interval != 0 {
+		t.Fatalf("read_back disable interval=%v", cfg.ReadBack.Interval)
+	}
+	if _, err = Load(write("c.yaml", base+"read_back:\n  interval: -5s\n")); err == nil {
+		t.Fatal("negative read_back.interval accepted")
+	}
+}
