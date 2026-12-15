@@ -29,6 +29,9 @@ type Config struct {
 	Effectiveness   EffectivenessConfig `yaml:"effectiveness"`
 	AbuseIPDB       abuseipdb.Config    `yaml:"abuseipdb"`
 	UpstreamTLS     UpstreamTLSConfig   `yaml:"upstream_tls"`
+	// StatusToken guards /sidecar/status*. Empty means loopback only.
+	// Prefer the SIDECAR_STATUS_TOKEN environment variable over the file.
+	StatusToken string `yaml:"status_token"`
 }
 
 // UpstreamTLSConfig configures TLS for outgoing calls to the upstream LAPI.
@@ -231,6 +234,10 @@ func Load(path string) (*Config, error) {
 	}
 	if v := os.Getenv("UPSTREAM_LAPI_TLS_INSECURE_SKIP_VERIFY"); v != "" {
 		cfg.UpstreamTLS.InsecureSkipVerify = v == "true" || v == "1"
+	}
+
+	if v := os.Getenv("SIDECAR_STATUS_TOKEN"); v != "" {
+		cfg.StatusToken = v
 	}
 
 	// AbuseIPDB environment variable overrides

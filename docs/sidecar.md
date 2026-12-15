@@ -126,3 +126,47 @@ curl http://YOUR_SIDECAR_HOST:8084/metrics
 ## Full Sidecar Documentation
 
 For Docker Compose examples, all config options, and Prometheus metrics reference, see [sidecar/README.md](../sidecar/README.md).
+
+## Claims, Verified State, and the Operator CLI
+
+The sidecar tracks every observed decision as a claim on its value, with
+provenance (origin, scenario, local or not, selected or dropped and why).
+Deleting one claim releases only that claim: while another selected claim
+remains, no downstream deletion is sent and the survivor is refreshed with
+its remaining duration. Deletions for values the sidecar never delivered are
+held and recorded, because a deletion by value could remove a hidden local
+ban or a foreign ipset entry. The deduplicated LAPI stream can hide claims,
+so status always reports `hidden_claims_possible: true` and never claims a
+value has no local ban.
+
+Desired transitions stay pending, with age, until ipset read-back verifies
+them. Delivery alone is not verification.
+
+A reconcile gate holds suspicious full-sync snapshots: empty after nonempty,
+or a raw count below half the last accepted count for a family, returns 503
+with `Retry-After` and leaves enforcement unchanged. A second consistent
+snapshot at least five minutes later is accepted as a genuine shrink. The
+gate is a heuristic; the stream carries no total count or checksum.
+
+Operator commands (same binary), each with `--json`:
+
+```bash
+sidecar status [--json] [--url http://host:8084]
+sidecar status ip 192.0.2.1 [--json]
+sidecar why 192.0.2.1 [--json]
+```
+
+`why` separates observed decision claims, desired selection with its reason
+(including capacity and score drops), delivered/pending state, and verified
+ipset membership. Run it on the gateway so it can read the managed ipsets
+(`crowdsec-blacklists`, `crowdsec6-blacklists`) and report missing desired
+values and foreign members. Foreign members are reported, never deleted.
+The CLI never calls the decision stream endpoint, so inspecting state cannot
+steal deltas from the bouncer.
+
+The status endpoints (`/sidecar/status`, `/sidecar/status/ip`,
+`/sidecar/why`) expose the ban list and provenance. Without a token they are
+loopback-only. Set `SIDECAR_STATUS_TOKEN` (preferred) or `status_token` in
+the config to query from another host, and export the same variable for the
+CLI. Exit codes: 0 healthy, 2 diverged or gate-held, 3 unknown or
+unreachable, 64 usage.

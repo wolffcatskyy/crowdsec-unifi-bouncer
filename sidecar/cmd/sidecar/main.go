@@ -25,6 +25,9 @@ var (
 )
 
 func main() {
+	if code := runCLI(os.Args[1:]); code >= 0 {
+		os.Exit(code)
+	}
 	configPath := flag.String("config", "config.yaml", "path to configuration file")
 	showVersion := flag.Bool("version", false, "show version and exit")
 	flag.Parse()

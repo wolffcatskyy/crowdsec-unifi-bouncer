@@ -5,6 +5,9 @@
 
 # Address to listen on (use 0.0.0.0 for Docker)
 listen_addr: "0.0.0.0:8084"
+# Guards /sidecar/status* (ban list + provenance). Empty = loopback only.
+# Prefer the SIDECAR_STATUS_TOKEN environment variable.
+# status_token: ""
 
 # Upstream CrowdSec LAPI URL
 upstream_lapi_url: "http://127.0.0.1:8080"

@@ -4,6 +4,7 @@ package proxy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -19,6 +20,8 @@ import (
 	"github.com/wolffcatskyy/crowdsec-unifi-bouncer/sidecar/internal/scorer"
 	"github.com/wolffcatskyy/crowdsec-unifi-bouncer/sidecar/internal/tracker"
 )
+
+var errGateHeld = errors.New("reconcile gate: suspicious snapshot held")
 
 // Handler handles HTTP requests and proxies to the upstream LAPI.
 type Handler struct {
@@ -54,10 +57,26 @@ type Handler struct {
 
 	// Stream-aware decision capping (per address family: the device keeps
 	// separate v4/v6 ipsets with separate maxelem, so caps are independent)
-	streamMu          sync.Mutex // total-mode gate, fetch and both-family state updates
+	streamMu          sync.Mutex // serializes every stream state transition
 	streamInitialized bool
 	streamTracker     *tracker.StreamTracker
 	streamTrackerV6   *tracker.StreamTracker
+
+	// Reconcile gate: last accepted full-sync shape. A suspicious empty or
+	// sharply shrunk snapshot is held (503) instead of stripping
+	// enforcement; two consistent snapshots at least gateConfirmDelay apart
+	// accept a genuine shrink.
+	now            func() time.Time
+	lastGoodRawV4  int
+	lastGoodRawV6  int
+	lastGoodAt     time.Time
+	suspectRawV4   int
+	suspectRawV6   int
+	suspectSince   time.Time
+	gateStale      bool
+	gateStaleSince time.Time
+	gateReason     string
+	snapshotSource string
 
 	// AbuseIPDB reporter
 	abuseReporter *abuseipdb.Reporter
@@ -100,6 +119,7 @@ func New(cfg *config.Config, logger *slog.Logger) *Handler {
 			Timeout:   30 * time.Second,
 			Transport: passthroughTransport,
 		},
+		now:             time.Now,
 		streamTracker:   tracker.NewWithScope(cfg.MaxDecisions, tracker.EvictionMode(cfg.EvictionMode), cfg.CapScope == "total", logger),
 		streamTrackerV6: tracker.NewWithScope(cfg.EffectiveMaxDecisionsV6(), tracker.EvictionMode(cfg.EvictionMode), cfg.CapScope == "total", logger),
 		abuseReporter:   abuseipdb.New(cfg.AbuseIPDB, logger),
@@ -117,6 +137,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.handleDecisions(w, r)
 	case "/v1/decisions/stream":
 		h.handleDecisionsStream(w, r)
+	case "/sidecar/status":
+		h.handleStatus(w, r)
+	case "/sidecar/status/ip", "/sidecar/why":
+		h.handleStatusIP(w, r)
 	case h.cfg.Health.Path:
 		if h.cfg.Health.Enabled {
 			h.handleHealth(w, r)
@@ -149,6 +173,11 @@ func (h *Handler) handleDecisions(w http.ResponseWriter, r *http.Request) {
 	if !fromCache {
 		var err error
 		decisions, stats, err = h.fetchAndScoreDecisions(ctx, r.URL.Query())
+		if errors.Is(err, errGateHeld) {
+			w.Header().Set("Retry-After", "60")
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
 		if err != nil {
 			h.logger.Error("failed to fetch decisions", "error", err)
 			h.metricsMu.Lock()
@@ -191,11 +220,96 @@ func (h *Handler) handleDecisions(w http.ResponseWriter, r *http.Request) {
 // independently, each against its own cap (max_decisions / max_decisions_v6),
 // then recombines them. The device's v4 and v6 ipsets have separate maxelem,
 // so a flood in one family must not evict the other.
-func (h *Handler) scoreAndCapPerFamily(decisions []lapi.Decision) ([]lapi.Decision, scorer.Stats) {
+func (h *Handler) scoreAndCapPerFamily(decisions []lapi.Decision) (kept, dropped []lapi.Decision, stats scorer.Stats) {
 	v4, v6 := SplitByFamily(decisions)
 	keptV4, statsV4 := h.scorer.ScoreAndTruncateWithStats(v4, h.cfg.MaxDecisions)
 	keptV6, statsV6 := h.scorer.ScoreAndTruncateWithStats(v6, h.cfg.EffectiveMaxDecisionsV6())
-	return append(keptV4, keptV6...), mergeStats(statsV4, statsV6)
+	kept = append(keptV4, keptV6...)
+	keptKeys := make(map[string]int, len(kept))
+	for _, d := range kept {
+		keptKeys[tracker.ClaimKey(d)]++
+	}
+	for _, d := range decisions {
+		key := tracker.ClaimKey(d)
+		if keptKeys[key] > 0 {
+			keptKeys[key]--
+			continue
+		}
+		dropped = append(dropped, d)
+	}
+	return kept, dropped, mergeStats(statsV4, statsV6)
+}
+
+// gateConfirmDelay is how long a suspicious shrink must persist, confirmed
+// by a second consistent snapshot, before it is accepted as genuine.
+const gateConfirmDelay = 5 * time.Minute
+
+// gateCheck reports whether a full-sync snapshot may replace current state.
+// Suspicious: empty after nonempty, or raw count below half the last
+// accepted raw count (per family, minimum baseline 20). Held snapshots
+// return false; the caller answers 503 so downstream keeps its current
+// enforcement and retries. This is a heuristic: the LAPI stream carries no
+// total count or checksum, so completeness cannot be proven from the body.
+func (h *Handler) gateCheck(rawV4, rawV6 int) bool {
+	suspicious := func(raw, last int) bool {
+		if last == 0 {
+			return false
+		}
+		if raw == 0 {
+			return true
+		}
+		return last >= 20 && raw*2 < last
+	}
+	if !suspicious(rawV4, h.lastGoodRawV4) && !suspicious(rawV6, h.lastGoodRawV6) {
+		h.suspectSince = time.Time{}
+		h.gateStale = false
+		h.gateReason = ""
+		return true
+	}
+	now := h.now()
+	consistent := h.suspectSince != (time.Time{}) &&
+		within20(rawV4, h.suspectRawV4) && within20(rawV6, h.suspectRawV6)
+	if consistent && now.Sub(h.suspectSince) >= gateConfirmDelay {
+		h.logger.Warn("reconcile gate: accepting confirmed shrunk snapshot",
+			"raw_v4", rawV4, "raw_v6", rawV6,
+			"last_good_v4", h.lastGoodRawV4, "last_good_v6", h.lastGoodRawV6)
+		h.suspectSince = time.Time{}
+		h.gateStale = false
+		h.gateReason = ""
+		return true
+	}
+	if !consistent {
+		h.suspectRawV4, h.suspectRawV6, h.suspectSince = rawV4, rawV6, now
+	}
+	if !h.gateStale {
+		h.gateStaleSince = now
+	}
+	h.gateStale = true
+	h.gateReason = "empty_or_sharply_shrunk_snapshot_held"
+	h.logger.Warn("reconcile gate: holding suspicious snapshot, enforcement unchanged",
+		"raw_v4", rawV4, "raw_v6", rawV6,
+		"last_good_v4", h.lastGoodRawV4, "last_good_v6", h.lastGoodRawV6)
+	return false
+}
+
+func within20(a, b int) bool {
+	if a == b {
+		return true
+	}
+	if a == 0 || b == 0 {
+		return false
+	}
+	diff := a - b
+	if diff < 0 {
+		diff = -diff
+	}
+	return diff*5 <= b
+}
+
+func (h *Handler) gateAccept(rawV4, rawV6 int, source string) {
+	h.lastGoodRawV4, h.lastGoodRawV6 = rawV4, rawV6
+	h.lastGoodAt = h.now()
+	h.snapshotSource = source
 }
 
 // handleDecisionsStream handles GET /v1/decisions/stream
@@ -208,9 +322,9 @@ func (h *Handler) handleDecisionsStream(w http.ResponseWriter, r *http.Request) 
 	ctx := r.Context()
 	startup := r.URL.Query().Get("startup") == "true"
 
+	h.streamMu.Lock()
+	defer h.streamMu.Unlock()
 	if h.cfg.CapScope == "total" {
-		h.streamMu.Lock()
-		defer h.streamMu.Unlock()
 		// Gate BEFORE fetching: a rejected delta must not advance the LAPI cursor.
 		if !startup && !h.streamInitialized {
 			h.logger.Warn("total cap awaiting downstream startup sync; restart the firewall bouncer")
@@ -236,30 +350,30 @@ func (h *Handler) handleDecisionsStream(w http.ResponseWriter, r *http.Request) 
 	h.metricsMu.Unlock()
 
 	if startup {
-		// Full sync: score, truncate to the per-family caps, initialize trackers
-		if len(stream.New) > 0 {
-			var stats scorer.Stats
-			stream.New, stats = h.scoreAndCapPerFamily(stream.New)
-
-			// Store stats and dropped IPs from stream scoring
-			h.droppedIPsMu.Lock()
-			h.droppedIPs = stats.DroppedIPs
-			h.droppedIPsMu.Unlock()
-
-			h.cacheMu.Lock()
-			h.cacheStats = stats
-			h.cacheMu.Unlock()
+		rawV4, rawV6 := SplitByFamily(stream.New)
+		if !h.gateCheck(len(rawV4), len(rawV6)) {
+			w.Header().Set("Retry-After", "60")
+			http.Error(w, "reconcile gate: suspicious empty or shrunk snapshot held; enforcement unchanged", http.StatusServiceUnavailable)
+			return
 		}
+		kept, dropped, stats := h.scoreAndCapPerFamily(stream.New)
+		stream.New = kept
+		h.droppedIPsMu.Lock()
+		h.droppedIPs = stats.DroppedIPs
+		h.droppedIPsMu.Unlock()
+		h.cacheMu.Lock()
+		h.cacheStats = stats
+		h.cacheMu.Unlock()
 
-		// Initialize trackers from the decisions that survived truncation
-		syncV4, syncV6 := SplitByFamily(stream.New)
-		h.streamTracker.Reset()
-		h.streamTracker.SetCapFromFullSync(syncV4)
-		h.streamTrackerV6.Reset()
-		h.streamTrackerV6.SetCapFromFullSync(syncV6)
+		syncV4, syncV6 := SplitByFamily(kept)
+		dropV4, dropV6 := SplitByFamily(dropped)
+		h.streamTracker.ReplaceBaseline(syncV4, dropV4)
+		h.streamTrackerV6.ReplaceBaseline(syncV6, dropV6)
+		h.gateAccept(len(rawV4), len(rawV6), "stream_startup")
 		if h.cfg.CapScope == "total" {
 			h.streamInitialized = true
 		}
+		stream.Deleted = nil
 	} else {
 		// Incremental: apply stream-aware capping per address family.
 		// The trackers enforce cumulative CAPI caps between full syncs
@@ -270,9 +384,12 @@ func (h *Handler) handleDecisionsStream(w http.ResponseWriter, r *http.Request) 
 		// upstream deletion list: the deduplicated stream hides local bans the
 		// tracker never observed, so a synthesized deletion by value could
 		// remove their ipset entries (issue #81).
-		keptV4 := h.streamTracker.FilterStreamDecisions(&lapi.DecisionStream{New: newV4, Deleted: delV4})
-		keptV6 := h.streamTrackerV6.FilterStreamDecisions(&lapi.DecisionStream{New: newV6, Deleted: delV6})
+		keptV4, deletedV4 := h.streamTracker.FilterStream(&lapi.DecisionStream{New: newV4, Deleted: delV4})
+		keptV6, deletedV6 := h.streamTrackerV6.FilterStream(&lapi.DecisionStream{New: newV6, Deleted: delV6})
 		stream.New = append(keptV4, keptV6...)
+		// Deletions are claim-filtered: releasing one claim while another
+		// selected claim remains sends no downstream deletion.
+		stream.Deleted = append(deletedV4, deletedV6...)
 
 		// Report new incremental decisions to AbuseIPDB (non-startup only).
 		// Startup decisions are existing bans, not new detections.
@@ -301,7 +418,18 @@ func (h *Handler) handleDecisionsStream(w http.ResponseWriter, r *http.Request) 
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(stream); err != nil {
 		h.logger.Error("failed to encode response", "error", err)
+		return
 	}
+	newValues := make([]string, 0, len(stream.New))
+	for _, d := range stream.New {
+		newValues = append(newValues, d.Value)
+	}
+	deletedValues := make([]string, 0, len(stream.Deleted))
+	for _, d := range stream.Deleted {
+		deletedValues = append(deletedValues, d.Value)
+	}
+	h.streamTracker.MarkDelivered(newValues, deletedValues)
+	h.streamTrackerV6.MarkDelivered(newValues, deletedValues)
 }
 
 // handleHealth handles the health check endpoint.
@@ -504,6 +632,30 @@ func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "# HELP crowdsec_sidecar_stream_capi_count Current number of CAPI decisions tracked since last full sync\n")
 	fmt.Fprintf(w, "# TYPE crowdsec_sidecar_stream_capi_count gauge\n")
 	fmt.Fprintf(w, "crowdsec_sidecar_stream_capi_count %d\n", sm.CAPICount)
+
+	sm6 := h.streamTrackerV6.GetMetrics()
+	fmt.Fprintf(w, "# HELP crowdsec_sidecar_claims Current observed decision claims\n")
+	fmt.Fprintf(w, "# TYPE crowdsec_sidecar_claims gauge\n")
+	fmt.Fprintf(w, "crowdsec_sidecar_claims %d\n", sm.Claims+sm6.Claims)
+	fmt.Fprintf(w, "# HELP crowdsec_sidecar_desired Current desired enforced values\n")
+	fmt.Fprintf(w, "# TYPE crowdsec_sidecar_desired gauge\n")
+	fmt.Fprintf(w, "crowdsec_sidecar_desired %d\n", sm.Desired+sm6.Desired)
+	fmt.Fprintf(w, "# HELP crowdsec_sidecar_pending Desired transitions not yet verified by read-back\n")
+	fmt.Fprintf(w, "# TYPE crowdsec_sidecar_pending gauge\n")
+	fmt.Fprintf(w, "crowdsec_sidecar_pending %d\n", sm.Pending+sm6.Pending)
+	fmt.Fprintf(w, "# HELP crowdsec_sidecar_dropped_capacity Values recorded but not selected for capacity\n")
+	fmt.Fprintf(w, "# TYPE crowdsec_sidecar_dropped_capacity gauge\n")
+	fmt.Fprintf(w, "crowdsec_sidecar_dropped_capacity %d\n", sm.DroppedCapacity+sm6.DroppedCapacity)
+	h.streamMu.Lock()
+	gateStale := h.gateStale
+	h.streamMu.Unlock()
+	gateVal := 0
+	if gateStale {
+		gateVal = 1
+	}
+	fmt.Fprintf(w, "# HELP crowdsec_sidecar_reconcile_gate_stale 1 while a suspicious snapshot is held\n")
+	fmt.Fprintf(w, "# TYPE crowdsec_sidecar_reconcile_gate_stale gauge\n")
+	fmt.Fprintf(w, "crowdsec_sidecar_reconcile_gate_stale %d\n", gateVal)
 
 	fmt.Fprintf(w, "# HELP crowdsec_sidecar_stream_eviction_mode Current eviction mode (0=cap, 1=evict)\n")
 	fmt.Fprintf(w, "# TYPE crowdsec_sidecar_stream_eviction_mode gauge\n")
@@ -785,6 +937,17 @@ func (h *Handler) fetchAndScoreDecisions(ctx context.Context, query map[string][
 	h.lastUpstreamCall = time.Now()
 	h.metricsMu.Unlock()
 
-	result, stats := h.scoreAndCapPerFamily(decisions)
+	rawV4, rawV6 := SplitByFamily(decisions)
+	h.streamMu.Lock()
+	defer h.streamMu.Unlock()
+	if !h.gateCheck(len(rawV4), len(rawV6)) {
+		return nil, scorer.Stats{}, errGateHeld
+	}
+	result, dropped, stats := h.scoreAndCapPerFamily(decisions)
+	syncV4, syncV6 := SplitByFamily(result)
+	dropV4, dropV6 := SplitByFamily(dropped)
+	h.streamTracker.ReplaceBaseline(syncV4, dropV4)
+	h.streamTrackerV6.ReplaceBaseline(syncV6, dropV6)
+	h.gateAccept(len(rawV4), len(rawV6), "decisions")
 	return result, stats, nil
 }
