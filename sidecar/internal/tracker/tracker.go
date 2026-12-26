@@ -268,6 +268,10 @@ type StreamTracker struct {
 
 	entries    map[string]*entry
 	tombstones map[string]*tombstone
+	// baselined is set once a full sync has been installed. Before that
+	// (for example after a sidecar restart while the bouncer keeps polling)
+	// unknown deletions pass through so unbans are not lost.
+	baselined bool
 
 	decisionsPassed  atomic.Int64
 	decisionsDropped atomic.Int64
@@ -551,16 +555,16 @@ func (t *StreamTracker) releaseClaim(d lapi.Decision, now time.Time) (sendDeleti
 			tb.releasedClaims[key] = struct{}{}
 			return false, nil
 		}
-		// Never delivered by this sidecar (or delivered before a restart):
-		// a value deletion could remove a hidden local or foreign entry.
-		// Hold it, record it, and let kernel timeout or full sync settle it.
+		// With a baseline, a value this sidecar never saw is held: a value
+		// deletion could remove a hidden local or foreign entry. Without
+		// one it may have been delivered before a restart, so pass it on.
 		t.tombstones[value] = &tombstone{
 			value:          value,
 			releasedClaims: map[string]struct{}{key: {}},
 			pendingSince:   now,
 			deletedAt:      now,
 		}
-		return false, nil
+		return !t.baselined, nil
 	}
 	c, ok := e.claims[key]
 	if !ok {
@@ -575,11 +579,14 @@ func (t *StreamTracker) releaseClaim(d lapi.Decision, now time.Time) (sendDeleti
 		return false, nil
 	}
 	wasSelected := c.Selected
+	// Non-ban and simulated decisions are forwarded unselected, so their
+	// deletions must be forwarded too.
+	delivered := wasSelected || c.Reason == ReasonUnsupported
 	delete(e.claims, key)
 	e.lastChange = now
 	if len(e.claims) == 0 {
 		delete(t.entries, value)
-		if wasSelected {
+		if delivered {
 			t.tombstones[value] = &tombstone{
 				value:          value,
 				releasedClaims: map[string]struct{}{key: {}},
@@ -590,7 +597,7 @@ func (t *StreamTracker) releaseClaim(d lapi.Decision, now time.Time) (sendDeleti
 		}
 		return false, nil
 	}
-	if wasSelected && !e.desired() {
+	if delivered && !e.desired() {
 		e.markPending(now)
 		return true, nil
 	}
@@ -736,6 +743,7 @@ func (t *StreamTracker) ReplaceBaseline(selected, dropped []lapi.Decision) {
 	now := t.now()
 	t.entries = make(map[string]*entry)
 	t.tombstones = make(map[string]*tombstone)
+	t.baselined = true
 	for _, d := range dropped {
 		reason := ReasonScore
 		if IsLocalOrigin(d.Origin) {

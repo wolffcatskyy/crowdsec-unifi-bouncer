@@ -46,6 +46,7 @@ func TestDeletionReleasesOnlyItsClaim(t *testing.T) {
 
 func TestUnknownDeletionHeld(t *testing.T) {
 	tr := New(10, ModeCap, testLogger())
+	tr.ReplaceBaseline(nil, nil)
 	_, deleted := tr.FilterStream(&lapi.DecisionStream{
 		Deleted: []lapi.Decision{claimDecision(9, "192.0.2.9", "CAPI")},
 	})
@@ -149,5 +150,26 @@ func TestUnknownClaimOnUnselectedValueHeld(t *testing.T) {
 	}
 	if entry, _, known := tr.Lookup("192.0.2.1"); !known || !entry.Desired {
 		t.Fatalf("selected entry disturbed: %+v known=%v", entry, known)
+	}
+}
+
+func TestUnknownDeletionPassesWithoutBaseline(t *testing.T) {
+	tr := New(10, ModeCap, nil)
+	d := claimDecision(9, "192.0.2.9", "CAPI")
+	_, deleted := tr.FilterStream(&lapi.DecisionStream{Deleted: []lapi.Decision{d}})
+	if len(deleted) != 1 {
+		t.Fatalf("deleted=%+v, want pass-through before any full sync", deleted)
+	}
+}
+
+func TestUnsupportedDeletionForwarded(t *testing.T) {
+	tr := New(10, ModeCap, nil)
+	tr.ReplaceBaseline(nil, nil)
+	d := claimDecision(7, "192.0.2.7", "CAPI")
+	d.Type = "captcha"
+	tr.FilterStream(&lapi.DecisionStream{New: []lapi.Decision{d}})
+	_, deleted := tr.FilterStream(&lapi.DecisionStream{Deleted: []lapi.Decision{d}})
+	if len(deleted) != 1 {
+		t.Fatalf("deleted=%+v, want forwarded", deleted)
 	}
 }

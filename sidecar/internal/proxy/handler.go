@@ -286,12 +286,12 @@ func (h *Handler) gateCheck(rawV4, rawV6 int) bool {
 		if last == 0 {
 			return false
 		}
-		if raw == 0 {
-			return true
-		}
 		return last >= 20 && raw*2 < last
 	}
-	if !suspicious(rawV4, h.lastGoodRawV4) && !suspicious(rawV6, h.lastGoodRawV6) {
+	// A wholly empty snapshot is always suspect. A small family emptying on
+	// its own (a few IPv6 bans expiring) must not hold the other one.
+	empty := rawV4+rawV6 == 0 && h.lastGoodRawV4+h.lastGoodRawV6 > 0
+	if !empty && !suspicious(rawV4, h.lastGoodRawV4) && !suspicious(rawV6, h.lastGoodRawV6) {
 		h.suspectSince = time.Time{}
 		h.gateStale = false
 		h.gateReason = ""
