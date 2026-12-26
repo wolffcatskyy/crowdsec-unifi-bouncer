@@ -101,7 +101,7 @@ jobs:
 
       - name: Build and push (runtime, distroless)
         id: build
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8  # v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
         with:
           context: sidecar
           target: runtime
@@ -116,7 +116,7 @@ jobs:
 
       - name: Build and push (debug, with shell)
         id: build-debug
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8  # v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
         with:
           context: sidecar
           target: debug
@@ -241,7 +241,7 @@ jobs:
 
       - name: Build runtime (multi-arch) to local registry
         id: build
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8  # v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
         with:
           context: sidecar
           target: runtime
@@ -253,7 +253,7 @@ jobs:
 
       - name: Build debug (multi-arch) to local registry
         id: build-debug
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8  # v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
         with:
           context: sidecar
           target: debug
