@@ -106,13 +106,13 @@ get_ipset_stats() {
     local maxelem=0
     local fill_ratio=0
 
-    if ipset list "$IPSET_NAME" -t 2>/dev/null | grep -q "^Name:"; then
+    if ipset list "$IPSET_NAME" -t 2>/dev/null | grep "^Name:" >/dev/null; then
         entries=$(ipset list "$IPSET_NAME" -t 2>/dev/null | awk '/^Number of entries:/{print $NF}')
         # ipset 7.x (UniFi OS) prints capacity inline in the Header line; older
         # ipset prints a standalone "Maxelem:" line. Try Header first, fall back.
         maxelem=$(ipset list "$IPSET_NAME" -t 2>/dev/null | awk '/^Header:/{for(i=1;i<=NF;i++) if($i=="maxelem") print $(i+1)}')
         if [ -z "$maxelem" ]; then
-            maxelem=$(ipset list "$IPSET_NAME" -t 2>/dev/null | awk '/^Maxelem:/{print $NF}')
+            maxelem=$(ipset list "$IPSET_NAME" -t 2>/dev/null | awk '/^Maxelem:/{print $NF} /^Header:/{for(i=1;i<=NF;i++) if($i=="maxelem") print $(i+1)}')
         fi
         entries="${entries:-0}"
         maxelem="${maxelem:-0}"
@@ -247,7 +247,7 @@ check_capacity() {
     if ipset list "$IPSET_V6_NAME" -t >/dev/null 2>&1; then
         local entries6 maxelem6
         entries6=$(ipset list "$IPSET_V6_NAME" -t 2>/dev/null | awk '/^Number of entries:/{print $NF}')
-        maxelem6=$(ipset list "$IPSET_V6_NAME" -t 2>/dev/null | awk '/^Maxelem:/{print $NF}')
+        maxelem6=$(ipset list "$IPSET_V6_NAME" -t 2>/dev/null | awk '/^Maxelem:/{print $NF} /^Header:/{for(i=1;i<=NF;i++) if($i=="maxelem") print $(i+1)}')
         entries6="${entries6:-0}"
         maxelem6="${maxelem6:-0}"
         if [ "$maxelem6" -gt 0 ]; then

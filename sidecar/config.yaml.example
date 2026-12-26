@@ -5,6 +5,9 @@
 
 # Address to listen on (use 0.0.0.0 for Docker)
 listen_addr: "0.0.0.0:8084"
+# Guards /sidecar/status* (ban list + provenance). Empty = loopback only.
+# Prefer the SIDECAR_STATUS_TOKEN environment variable.
+# status_token: ""
 
 # Upstream CrowdSec LAPI URL
 upstream_lapi_url: "http://127.0.0.1:8080"
@@ -46,6 +49,14 @@ eviction_mode: "cap"
 # After a sidecar restart, total mode returns 503 on deltas until the firewall
 # bouncer is cleanly restarted and sends its startup full sync. No timed resync.
 cap_scope: "incremental"
+
+# Daemon ipset read-back: verifies desired transitions against actual
+# firewall membership. Set interval: 0s to disable (remote sidecar with
+# no ipset access); verified state then stays unknown, never assumed.
+read_back:
+  interval: 60s
+  ipset_v4: "crowdsec-blacklists"
+  ipset_v6: "crowdsec6-blacklists"
 
 # How long to cache LAPI responses
 # Reduces load on LAPI while ensuring bouncer gets fresh-enough data

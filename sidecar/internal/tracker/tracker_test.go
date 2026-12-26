@@ -459,23 +459,12 @@ func TestStreamTracker_EvictModeBaselineProtected(t *testing.T) {
 		t.Errorf("expected BaseCount=3 (baseline protected from eviction), got %d", metrics.BaseCount)
 	}
 
-	// Verify the baseline decisions are still tracked in the full sync set
-	tr.mu.Lock()
-	_, b1Exists := tr.fullSyncSet["10.0.0.1"]
-	_, b2Exists := tr.fullSyncSet["10.0.0.2"]
-	_, b3Exists := tr.fullSyncSet["10.0.0.3"]
-	tr.mu.Unlock()
-
-	if !b1Exists || !b2Exists || !b3Exists {
-		t.Errorf("baseline decisions were removed from fullSyncSet after eviction")
-	}
-
-	// And the new decision is in trackedSet
-	tr.mu.Lock()
-	_, newExists := tr.trackedSet["10.0.0.100"]
-	tr.mu.Unlock()
-	if !newExists {
-		t.Errorf("evicted decision not in trackedSet")
+	// Verify the baseline decisions are still desired after eviction.
+	for _, v := range []string{"10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.100"} {
+		entry, _, known := tr.Lookup(v)
+		if !known || !entry.Desired {
+			t.Errorf("%s not desired after eviction: %+v", v, entry)
+		}
 	}
 }
 

@@ -436,9 +436,9 @@ func TestHandler_MetricsTopNAggregation(t *testing.T) {
 			"default":      5,
 		},
 		ScenarioDropped: map[string]int{
-			"default":           30,
-			"http-bad-ua":       15,
-			"http-path-trav":    5,
+			"default":        30,
+			"http-bad-ua":    15,
+			"http-path-trav": 5,
 		},
 		OriginKept:    map[string]int{"crowdsec": 20, "CAPI": 30},
 		OriginDropped: map[string]int{"CAPI": 50},
@@ -508,7 +508,9 @@ func TestHandlerStreamDeletedNeverAugmentedByEviction(t *testing.T) {
 		t.Fatalf("startup code=%d", code)
 	}
 
-	// Delta 1: passes A; upstream's own deletion D must pass through exactly.
+	// Delta 1: passes A; upstream deletion D names a value this sidecar
+	// never delivered, so it is held: a value deletion could remove a
+	// hidden local or foreign ipset entry.
 	code, s := capPoll(t, h, false)
 	if code != 200 {
 		t.Fatalf("delta1 code=%d", code)
@@ -516,8 +518,8 @@ func TestHandlerStreamDeletedNeverAugmentedByEviction(t *testing.T) {
 	if len(s.New) != 1 || s.New[0].Value != "192.0.2.1" {
 		t.Fatalf("delta1 new=%+v", s.New)
 	}
-	if len(s.Deleted) != 1 || s.Deleted[0].Value != "192.0.2.9" {
-		t.Fatalf("delta1 deleted=%+v", s.Deleted)
+	if len(s.Deleted) != 0 {
+		t.Fatalf("delta1 deleted=%+v, want held unknown deletion", s.Deleted)
 	}
 
 	// Delta 2: at cap in evict mode the tracker rotates A out for B, but the
@@ -603,7 +605,9 @@ func TestHandlerEvictionDoesNotDeleteHiddenLocalBan(t *testing.T) {
 		t.Fatalf("expected 1 tracker eviction, got %d", ev)
 	}
 
-	// Delta 3: the only deletion the bouncer ever hears for A is upstream's own.
+	// Delta 3: upstream deletes the evicted claim. It was not selected, so
+	// the deletion is held too: the ipset entry may enforce a hidden local
+	// ban, and kernel timeout or full sync settles it.
 	code, s = capPoll(t, h, false)
 	if code != 200 {
 		t.Fatalf("delta3 code=%d", code)
@@ -611,7 +615,7 @@ func TestHandlerEvictionDoesNotDeleteHiddenLocalBan(t *testing.T) {
 	if len(s.New) != 0 {
 		t.Fatalf("delta3 new=%+v", s.New)
 	}
-	if len(s.Deleted) != 1 || s.Deleted[0].Value != "192.0.2.1" {
-		t.Fatalf("upstream deletion for A must pass through exactly once: %+v", s.Deleted)
+	if len(s.Deleted) != 0 {
+		t.Fatalf("deletion of evicted claim must be held: %+v", s.Deleted)
 	}
 }
