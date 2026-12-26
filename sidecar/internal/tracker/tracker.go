@@ -595,24 +595,40 @@ func (t *StreamTracker) releaseClaim(d lapi.Decision, now time.Time) (sendDeleti
 		return true, nil
 	}
 	if wasSelected && e.desired() {
-		// Refresh the surviving claim with its remaining duration so the
-		// kernel timeout tracks the survivor, not the deleted claim.
-		for _, survivor := range e.claims {
-			if survivor.Selected {
-				d := survivor.decision
-				if !survivor.ExpiresAt.IsZero() {
-					remaining := survivor.ExpiresAt.Sub(now)
-					if remaining <= 0 {
-						return false, nil
-					}
-					d.Duration = remaining.Round(time.Second).String()
-					d.ParsedDuration = remaining
-				}
-				return false, &d
+		// Refresh from the selected claim that lasts longest, so the kernel
+		// timeout tracks the survivors and not the deleted claim. A claim
+		// without an expiry outlasts any timed one.
+		var best *Claim
+		for _, c := range e.claims {
+			if !c.Selected {
+				continue
 			}
+			if best == nil || outlasts(c, best) {
+				best = c
+			}
+		}
+		if best != nil {
+			d := best.decision
+			if !best.ExpiresAt.IsZero() {
+				remaining := best.ExpiresAt.Sub(now)
+				if remaining <= 0 {
+					return false, nil
+				}
+				d.Duration = remaining.Round(time.Second).String()
+				d.ParsedDuration = remaining
+			}
+			return false, &d
 		}
 	}
 	return false, nil
+}
+
+// outlasts reports whether claim a is enforced longer than claim b.
+func outlasts(a, b *Claim) bool {
+	if a.ExpiresAt.IsZero() || b.ExpiresAt.IsZero() {
+		return a.ExpiresAt.IsZero() && !b.ExpiresAt.IsZero()
+	}
+	return a.ExpiresAt.After(b.ExpiresAt)
 }
 
 // FilterStream processes an incremental batch and returns the new decisions
@@ -843,6 +859,19 @@ func (t *StreamTracker) Snapshot() Snapshot {
 	sort.Slice(snap.Entries, func(i, j int) bool { return snap.Entries[i].Value < snap.Entries[j].Value })
 	sort.Slice(snap.Tombstones, func(i, j int) bool { return snap.Tombstones[i].Value < snap.Tombstones[j].Value })
 	return snap
+}
+
+// InvalidateReadBack drops earlier verification results after a failed
+// read-back, so status reports unknown. Pending state is left unchanged.
+func (t *StreamTracker) InvalidateReadBack() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, e := range t.entries {
+		e.verifiedAt, e.verifiedPresent = time.Time{}, nil
+	}
+	for _, tb := range t.tombstones {
+		tb.verifiedAt, tb.verifiedPresent = time.Time{}, nil
+	}
 }
 
 // ApplyReadBack records an ipset read-back: present is the managed set's

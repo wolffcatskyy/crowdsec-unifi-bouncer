@@ -60,6 +60,7 @@ type Handler struct {
 	// separate v4/v6 ipsets with separate maxelem, so caps are independent)
 	streamMu          sync.Mutex // serializes every stream state transition
 	streamInitialized bool
+	streamSeen        bool // a stream request has arrived; guarded by streamMu
 	streamTracker     *tracker.StreamTracker
 	streamTrackerV6   *tracker.StreamTracker
 
@@ -354,6 +355,8 @@ func (h *Handler) handleDecisionsStream(w http.ResponseWriter, r *http.Request) 
 
 	h.streamMu.Lock()
 	defer h.streamMu.Unlock()
+	// From here on the stream consumer owns tracker and gate state.
+	h.streamSeen = true
 	if h.cfg.CapScope == "total" {
 		// Gate BEFORE fetching: a rejected delta must not advance the LAPI cursor.
 		if !startup && !h.streamInitialized {
@@ -825,6 +828,8 @@ func (h *Handler) applyReadBack(ctx context.Context, name string, tr *tracker.St
 		status.MissingCount = len(missing)
 		status.ForeignCount = len(foreign)
 	} else {
+		// Do not keep reporting an older verification as current.
+		tr.InvalidateReadBack()
 		h.logger.Debug("ipset read-back unavailable; verified state unknown",
 			"set", name, "error", set.Error)
 	}
@@ -1040,6 +1045,12 @@ func (h *Handler) fetchAndScoreDecisions(ctx context.Context, query map[string][
 	rawV4, rawV6 := SplitByFamily(decisions)
 	h.streamMu.Lock()
 	defer h.streamMu.Unlock()
+	if h.streamSeen {
+		// A stream consumer enforces what the stream delivered. This
+		// response is never delivered to it, so it must not replace the
+		// baseline or move the reconcile gate.
+		return result, stats, nil
+	}
 	if !h.gateCheck(len(rawV4), len(rawV6)) {
 		return nil, scorer.Stats{}, errGateHeld
 	}
