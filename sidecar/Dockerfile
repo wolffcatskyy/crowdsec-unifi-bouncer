@@ -11,7 +11,7 @@
 
 # Build stage. --platform=$BUILDPLATFORM keeps the compiler native on the CI
 # host; Go cross-compiles for the target arch (no QEMU emulation needed).
-FROM --platform=$BUILDPLATFORM golang:1.25-alpine@sha256:1ae0735f00daffa3aaf1363a5184c0d2dc55c78e3db4ec70241cdac97bf84b59 AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS builder
 
 WORKDIR /src
 
