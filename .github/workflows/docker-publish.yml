@@ -130,7 +130,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=sidecar-debug
 
       - name: Generate SBOM (CycloneDX, runtime)
-        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610  # v0
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56  # v0.24.4
         with:
           image: ${{ env.GHCR_IMAGE }}@${{ steps.build.outputs.digest }}
           format: cyclonedx-json
@@ -139,7 +139,7 @@ jobs:
           upload-release-assets: false
 
       - name: Generate SBOM (CycloneDX, debug)
-        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610  # v0
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56  # v0.24.4
         with:
           image: ${{ env.GHCR_IMAGE }}@${{ steps.build-debug.outputs.digest }}
           format: cyclonedx-json
@@ -303,7 +303,7 @@ jobs:
           done
 
       - name: Generate SBOM (CycloneDX)
-        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610  # v0
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56  # v0.24.4
         with:
           image: ${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
           format: cyclonedx-json
